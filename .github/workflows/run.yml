@@ -23,3 +23,5 @@ jobs:
           LLM_MODEL: ${{ secrets.LLM_MODEL }}
           SYMBOLS: MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,1000PEPEUSDT
           COOLDOWN_MIN: 60
+          MIN_SCORE: 70
+          MIN_RR: 1.5
