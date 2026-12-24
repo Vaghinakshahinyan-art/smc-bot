@@ -33,15 +33,25 @@ def fetch(symbol, tf, limit=200):
     df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
     return df
 
-def swings(df):
+def swings(df, left=3, right=3):
     h, l = df["high"].values, df["low"].values
     highs, lows = [], []
-    for i in range(3, len(df) - 3):
-        if h[i] == max(h[i-3:i+4]):
+    for i in range(left, len(df) - right):
+        if h[i] == max(h[i-left:i+right+1]):
             highs.append(h[i])
-        if l[i] == min(l[i-3:i+4]):
+        if l[i] == min(l[i-left:i+right+1]):
             lows.append(l[i])
     return highs[-3:], lows[-3:]
+
+def get_bias(df):
+    highs, lows = swings(df, 3, 3)
+    if len(highs) < 2 or len(lows) < 2:
+        return "neutral"
+    if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
+        return "bullish"
+    if highs[-1] < highs[-2] and lows[-1] < lows[-2]:
+        return "bearish"
+    return "neutral"
 
 def atr(df, n=14):
     tr = pd.concat([
@@ -78,17 +88,13 @@ def save_last_signal_time(symbol, ts):
 
 for SYMBOL in SYMBOLS:
     try:
+        df4h = fetch(SYMBOL, "4h")
         df1h = fetch(SYMBOL, "1h")
         df15 = fetch(SYMBOL, "15m")
         df5 = fetch(SYMBOL, "5m")
 
-        h1, l1 = swings(df1h)
-        bias = "neutral"
-        if len(h1) >= 2 and len(l1) >= 2:
-            if h1[-1] > h1[-2] and l1[-1] > l1[-2]:
-                bias = "bullish"
-            elif h1[-1] < h1[-2] and l1[-1] < l1[-2]:
-                bias = "bearish"
+        bias_4h = get_bias(df4h)
+        bias_1h = get_bias(df1h)
 
         price = float(df5["close"].iloc[-1])
         atr5 = atr(df5, 14)
@@ -98,7 +104,8 @@ for SYMBOL in SYMBOLS:
         context = {
             "symbol": SYMBOL,
             "price": price,
-            "bias_1h": bias,
+            "bias_4h": bias_4h,
+            "bias_1h": bias_1h,
             "atr_5m": round(atr5, 6),
             "last_volume_5m": round(vol5, 4),
             "avg_volume_20_5m": round(avg_vol5, 4),
@@ -108,7 +115,7 @@ for SYMBOL in SYMBOLS:
         prompt = f"""
 Ты SMC-аналитик. Анализируй строго по данным.
 Правила:
-1) Торгуй только в сторону bias_1h.
+1) Торгуй только в сторону bias_4h и bias_1h. Если bias_4h=bullish — запрещены sell; если bias_4h=bearish — запрещены buy.
 2) Вход только если на 5м есть подтверждение (CHoCH/MSS, сильная свеча, всплеск объёма > 1.3× среднего).
 3) Стоп-лосс за экстремум, не ближе 1.2×atr_5m от входа.
 4) R:R (TP1) минимум {MIN_RR}.
@@ -147,7 +154,15 @@ for SYMBOL in SYMBOLS:
                 print(f"{SYMBOL}: bad levels in signal")
                 continue
 
-            # проверка ATR-дистанции стопа
+            # 4H-фильтр на стороне кода
+            if bias_4h == "bullish" and action == "sell":
+                print(f"{SYMBOL}: blocked by 4H filter (sell against bullish 4H)")
+                continue
+            if bias_4h == "bearish" and action == "buy":
+                print(f"{SYMBOL}: blocked by 4H filter (buy against bearish 4H)")
+                continue
+
+            # ATR-фильтр
             if abs(entry - stop) < 1.2 * atr5:
                 print(f"{SYMBOL}: stop too close to entry (ATR filter)")
                 continue
@@ -171,13 +186,14 @@ for SYMBOL in SYMBOLS:
                 f"TP1: {tp1}\n"
                 f"RR: {rr:.2f}\n"
                 f"Score: {score}\n"
+                f"4H: {bias_4h} | 1H: {bias_1h}\n"
                 f"Reason: {sig.get('reason')}"
             )
             send_tg(msg)
             save_last_signal_time(SYMBOL, now_ts)
-            print(f"{SYMBOL}: Signal sent (score={score})")
+            print(f"{SYMBOL}: Signal sent (score={score}, 4H={bias_4h}, 1H={bias_1h})")
         else:
-            print(f"{SYMBOL}: No trade (action={action}, score={score})", sig)
+            print(f"{SYMBOL}: No trade (action={action}, score={score}, 4H={bias_4h}, 1H={bias_1h})")
 
     except Exception as e:
         print(f"{SYMBOL} error:", e)
