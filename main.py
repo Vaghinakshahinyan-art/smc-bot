@@ -19,7 +19,7 @@ def send_tg(text):
     )
 
 def fetch(tf, limit=200):
-    ex = ccxt.bybit({"options": {"defaultType": "linear"}})
+    ex = ccxt.mexc({"options": {"defaultType": "swap"}})
     raw = ex.fetch_ohlcv(SYMBOL, timeframe=tf, limit=limit)
     df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
     return df
