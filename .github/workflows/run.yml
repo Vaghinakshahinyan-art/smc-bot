@@ -2,7 +2,7 @@ name: SMC Signal Bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
 
 jobs:
@@ -21,4 +21,5 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_URL: ${{ secrets.LLM_URL }}
           LLM_MODEL: ${{ secrets.LLM_MODEL }}
-          SYMBOL: BTCUSDT
+          SYMBOLS: MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,1000PEPEUSDT
+          COOLDOWN_MIN: 60
