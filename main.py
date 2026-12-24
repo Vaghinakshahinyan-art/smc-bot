@@ -73,7 +73,8 @@ r = requests.post(
     },
     timeout=60,
 )
-text = r.json()["choices"][0]["message"]["content"]
+print("STATUS:", r.status_code)
+print("BODY:", r.text[:1000])text = r.json()["choices"][0]["message"]["content"]
 text = text.replace("```json", "").replace("```", "").strip()
 sig = json.loads(text)
 
