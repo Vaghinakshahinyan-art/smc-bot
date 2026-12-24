@@ -21,7 +21,7 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_URL: ${{ secrets.LLM_URL }}
           LLM_MODEL: ${{ secrets.LLM_MODEL }}
-          SYMBOLS: MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,PAXGUSDT
+          SYMBOLS: MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,GOLD(XAU)USDT
           COOLDOWN_MIN: 60
           MIN_SCORE: 70
           MIN_RR: 1.5
