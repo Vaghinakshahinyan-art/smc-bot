@@ -16,8 +16,9 @@ LLM_API_KEY = os.getenv("LLM_API_KEY")
 LLM_URL = os.getenv("LLM_URL", "https://api.deepseek.com/chat/completions")
 LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-chat")
 
-# антиспам: сколько минут не повторять сигнал по одной монете
 COOLDOWN_MIN = int(os.getenv("COOLDOWN_MIN", "60"))
+MIN_SCORE = int(os.getenv("MIN_SCORE", "70"))
+MIN_RR = float(os.getenv("MIN_RR", "1.5"))
 
 def send_tg(text):
     requests.post(
@@ -26,9 +27,9 @@ def send_tg(text):
         timeout=20,
     )
 
-def fetch(tf, limit=200):
+def fetch(symbol, tf, limit=200):
     ex = ccxt.mexc({"options": {"defaultType": "swap"}})
-    raw = ex.fetch_ohlcv(SYMBOL, timeframe=tf, limit=limit)
+    raw = ex.fetch_ohlcv(symbol, timeframe=tf, limit=limit)
     df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
     return df
 
@@ -42,8 +43,18 @@ def swings(df):
             lows.append(l[i])
     return highs[-3:], lows[-3:]
 
+def atr(df, n=14):
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - df["close"].shift()).abs(),
+        (df["low"] - df["close"].shift()).abs(),
+    ], axis=1).max(axis=1)
+    return float(tr.rolling(n).mean().iloc[-1])
+
+def avg_volume(df, n=20):
+    return float(df["volume"].tail(n).mean())
+
 def get_last_signal_time(symbol):
-    """Читает время последнего сигнала по монете из локального файла."""
     if not os.path.exists("last_signals.json"):
         return 0
     try:
@@ -67,9 +78,9 @@ def save_last_signal_time(symbol, ts):
 
 for SYMBOL in SYMBOLS:
     try:
-        df1h = fetch("1h")
-        df15 = fetch("15m")
-        df5 = fetch("5m")
+        df1h = fetch(SYMBOL, "1h")
+        df15 = fetch(SYMBOL, "15m")
+        df5 = fetch(SYMBOL, "5m")
 
         h1, l1 = swings(df1h)
         bias = "neutral"
@@ -80,19 +91,33 @@ for SYMBOL in SYMBOLS:
                 bias = "bearish"
 
         price = float(df5["close"].iloc[-1])
+        atr5 = atr(df5, 14)
+        vol5 = float(df5["volume"].iloc[-1])
+        avg_vol5 = avg_volume(df5, 20)
+
         context = {
             "symbol": SYMBOL,
             "price": price,
             "bias_1h": bias,
-            "last_candles_5m": df5[["open", "high", "low", "close"]].tail(20).to_dict(orient="records"),
+            "atr_5m": round(atr5, 6),
+            "last_volume_5m": round(vol5, 4),
+            "avg_volume_20_5m": round(avg_vol5, 4),
+            "last_candles_5m": df5[["open", "high", "low", "close", "volume"]].tail(30).to_dict(orient="records"),
         }
 
         prompt = f"""
-Ты SMC-аналитик. По данным реши: buy / sell / wait.
-Торгуй только в сторону bias_1h.
-Если нет сетапа — wait.
-Верни только JSON:
-{{"action":"buy|sell|wait","entry":0,"stop":0,"tp1":0,"confidence":0,"reason":""}}
+Ты SMC-аналитик. Анализируй строго по данным.
+Правила:
+1) Торгуй только в сторону bias_1h.
+2) Вход только если на 5м есть подтверждение (CHoCH/MSS, сильная свеча, всплеск объёма > 1.3× среднего).
+3) Стоп-лосс за экстремум, не ближе 1.2×atr_5m от входа.
+4) R:R (TP1) минимум {MIN_RR}.
+5) Оцени качество сетапа score от 0 до 100. Если score < {MIN_SCORE} — action="wait".
+6) Если нет чёткого сетапа — action="wait".
+
+Верни ТОЛЬКО валидный JSON без markdown:
+{{"action":"buy|sell|wait","entry":0,"stop":0,"tp1":0,"score":0,"reason":""}}
+
 Данные: {json.dumps(context)}
 """
 
@@ -110,27 +135,49 @@ for SYMBOL in SYMBOLS:
         text = text.replace("```json", "").replace("```", "").strip()
         sig = json.loads(text)
 
-        if sig.get("action") in ("buy", "sell"):
+        action = sig.get("action")
+        score = int(sig.get("score", 0))
+
+        if action in ("buy", "sell") and score >= MIN_SCORE:
+            try:
+                entry = float(sig["entry"])
+                stop = float(sig["stop"])
+                tp1 = float(sig["tp1"])
+            except Exception:
+                print(f"{SYMBOL}: bad levels in signal")
+                continue
+
+            # проверка ATR-дистанции стопа
+            if abs(entry - stop) < 1.2 * atr5:
+                print(f"{SYMBOL}: stop too close to entry (ATR filter)")
+                continue
+
+            rr = abs(tp1 - entry) / abs(entry - stop) if abs(entry - stop) > 0 else 0
+            if rr < MIN_RR:
+                print(f"{SYMBOL}: RR too low ({rr:.2f})")
+                continue
+
             last_ts = get_last_signal_time(SYMBOL)
             now_ts = int(time.time())
             if now_ts - last_ts < COOLDOWN_MIN * 60:
-                print(f"{SYMBOL}: Signal skipped (cooldown)")
+                print(f"{SYMBOL}: skipped (cooldown)")
                 continue
 
             msg = (
                 f"{SYMBOL}\n"
-                f"Action: {sig['action']}\n"
-                f"Entry: {sig.get('entry')}\n"
-                f"Stop: {sig.get('stop')}\n"
-                f"TP1: {sig.get('tp1')}\n"
-                f"Confidence: {sig.get('confidence')}\n"
+                f"Action: {action}\n"
+                f"Entry: {entry}\n"
+                f"Stop: {stop}\n"
+                f"TP1: {tp1}\n"
+                f"RR: {rr:.2f}\n"
+                f"Score: {score}\n"
                 f"Reason: {sig.get('reason')}"
             )
             send_tg(msg)
             save_last_signal_time(SYMBOL, now_ts)
-            print(f"{SYMBOL}: Signal sent")
+            print(f"{SYMBOL}: Signal sent (score={score})")
         else:
-            print(f"{SYMBOL}: No trade", sig)
+            print(f"{SYMBOL}: No trade (action={action}, score={score})", sig)
 
     except Exception as e:
         print(f"{SYMBOL} error:", e)
