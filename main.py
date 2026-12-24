@@ -7,7 +7,7 @@ import pandas as pd
 
 SYMBOLS = [s.strip().upper() for s in os.getenv(
     "SYMBOLS",
-    "MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,PAXGUSDT"
+    "MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,GOLD(XAU)USDT"
 ).split(",") if s.strip()]
 
 TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN")
