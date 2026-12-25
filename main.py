@@ -1,40 +1,60 @@
-import os
-import json
-import time
+#!/usr/bin/env python3
+"""Сигналы MEXC USDT perpetual. Без ордеров. По умолчанию автономная демонстрация."""
+
+import argparse
 import csv
+import json
 import math
+import os
+import re
 import shutil
-from datetime import datetime, timezone, timedelta
-import requests
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
 import ccxt
-import pandas as pd
 import numpy as np
+import pandas as pd
+import requests
 
-SYMBOLS = [s.strip().upper() for s in os.getenv(
-    "SYMBOLS",
-    "MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,ZECUSDT"
-).split(",") if s.strip()]
+UTC = timezone.utc
+HERE = Path(__file__).resolve().parent
+DATA = Path(os.getenv("DATA_DIR", str(HERE / "smc_data"))).expanduser().resolve()
+TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
+CHAT = os.getenv("TG_CHAT_ID", "").strip()
+ADMIN = os.getenv("TG_ADMIN_ID", "").strip()
+API_KEY = os.getenv("LLM_API_KEY", "").strip()
+LLM_URL = os.getenv("LLM_URL", "https://api.deepseek.com/chat/completions").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-flash").strip()
+DEFAULT_SYMBOLS = "MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,ZECUSDT"
 
-TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN")
-TG_CHAT_ID = os.getenv("TG_CHAT_ID")
-LLM_API_KEY = os.getenv("LLM_API_KEY")
-LLM_URL = os.getenv("LLM_URL", "https://api.deepseek.com/chat/completions")
-LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-chat")
 
+def values(key, default=""):
+    return [x.strip() for x in os.getenv(key, default).split(",") if x.strip()]
+
+
+def canonical(s):
+    s = s.upper().strip().removesuffix(":USDT").replace("/", "").replace("_", "")
+    if not re.fullmatch(r"[A-Z0-9]+USDT", s):
+        raise ValueError("Ожидается линейный контракт вида MNTUSDT")
+    return s
+
+
+SYMBOLS = list(dict.fromkeys(canonical(s) for s in values("SYMBOLS", DEFAULT_SYMBOLS)))
 COOLDOWN_MIN = int(os.getenv("COOLDOWN_MIN", "240"))
 MIN_SCORE = int(os.getenv("MIN_SCORE", "70"))
 MIN_RR = float(os.getenv("MIN_RR", "2.0"))
 MIN_STOP_PCT = float(os.getenv("MIN_STOP_PCT", "1.2"))
-
 MAX_SIGNALS_PER_RUN = int(os.getenv("MAX_SIGNALS_PER_RUN", "2"))
 MAX_SIGNALS_PER_DAY = int(os.getenv("MAX_SIGNALS_PER_DAY", "5"))
-BLOCK_WEEKENDS = os.getenv("BLOCK_WEEKENDS", "false").lower() == "true"
-QUIET_HOURS_UTC = [int(x.strip()) for x in os.getenv("QUIET_HOURS_UTC", "22,23,0,1,2,3").split(",") if x.strip().isdigit()]
-NEWS_BLACKOUT_UTC = [x.strip() for x in os.getenv("NEWS_BLACKOUT_UTC", "").split(",") if x.strip()]
+BLOCK_WEEKENDS = os.getenv("BLOCK_WEEKENDS", "false").lower() in {"true", "yes", "1"}
+QUIET_HOURS_UTC = set(map(int, values("QUIET_HOURS_UTC", "22,23,0,1,2,3")))
+NEWS_BLACKOUT_UTC = values("NEWS_BLACKOUT_UTC")
 NEWS_BEFORE_MIN = int(os.getenv("NEWS_BEFORE_MIN", "90"))
 NEWS_AFTER_MIN = int(os.getenv("NEWS_AFTER_MIN", "30"))
 MAX_CANDIDATE_CORR = float(os.getenv("MAX_CANDIDATE_CORR", "0.85"))
-
 ACCOUNT_SIZE = float(os.getenv("ACCOUNT_SIZE", "500"))
 RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.5"))
 LEVERAGE = int(os.getenv("LEVERAGE", "3"))
@@ -42,1615 +62,1747 @@ TIME_STOP_HOURS = int(os.getenv("TIME_STOP_HOURS", "48"))
 HEARTBEAT_HOUR_UTC = int(os.getenv("HEARTBEAT_HOUR_UTC", "20"))
 NEAR_ALERT_MIN_GAP = int(os.getenv("NEAR_ALERT_MIN_GAP", "120"))
 NEAR_ALERT_MARGIN = int(os.getenv("NEAR_ALERT_MARGIN", "5"))
+TF = ("1M", "1w", "1d", "12h", "6h", "4h", "1h")
+COLUMNS = ["ts", "open", "high", "low", "close", "volume"]
+STRATEGIES = {"SMC", "TrendPullback", "Breakout"}
+LOG_FIELDS = "ts_utc symbol status strategy action entry stop tp1 tp2 rr score stop_pct regime session 1M 1W 1D 12H 6H 4H 1H smc_bull smc_bear funding oi_change_30m fib_near reason raw_score penalty stop_adjusted".split()
+RESULT_FIELDS = "ts_sent ts_entry ts_closed symbol strategy action entry stop tp1 tp2 score result tp1_hit hours_to_result mfe_pct mae_pct gross_r".split()
 
-STATE_PATH = "/root/state.json"
-LOG_CSV = "/root/signals_log.csv"
-RESULTS_CSV = "/root/results_log.csv"
-BACKUP_DIR = "/root/backups"
 
-LOG_FIELDS = [
-    "ts_utc", "symbol", "status", "strategy", "action",
-    "entry", "stop", "tp1", "tp2", "rr", "score", "stop_pct",
-    "regime", "session", "1M", "1W", "1D", "12H", "6H", "4H", "1H",
-    "smc_bull", "smc_bear", "funding", "oi_change_30m", "fib_near", "reason"
-]
+def utcnow():
+    return datetime.now(UTC)
 
-RESULT_FIELDS = [
-    "ts_sent", "ts_closed", "symbol", "strategy", "action",
-    "entry", "stop", "tp1", "tp2", "score",
-    "result", "tp1_hit", "hours_to_result", "mfe_pct", "mae_pct"
-]
 
-EX = ccxt.mexc({"options": {"defaultType": "swap"}, "enableRateLimit": True, "timeout": 15000})
+def iso(ts):
+    return datetime.fromtimestamp(ts, UTC).isoformat()
 
-# ---------- БАЗОВЫЕ УТИЛИТЫ ----------
 
-def send_tg(text):
-    for attempt in range(2):
-        try:
-            requests.post(
-                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                json={"chat_id": TG_CHAT_ID, "text": text},
-                timeout=20,
-            )
-            return
-        except Exception as e:
-            print("send_tg error:", e)
-            time.sleep(2)
+def session_info(t):
+    h = t.hour
+    weekend = t.weekday() >= 5
+    session = (
+        "weekend"
+        if weekend
+        else "asia"
+        if h < 8
+        else "london"
+        if h < 12
+        else "prime"
+        if h < 16
+        else "ny"
+        if h < 22
+        else "late"
+    )
+    return session, h in QUIET_HOURS_UTC, weekend and BLOCK_WEEKENDS
 
-def send_tg_pair(short_msg, full_msg):
-    send_tg(short_msg)
-    time.sleep(1.5)
-    send_tg(full_msg)
 
-def default_state():
+def in_news_blackout(t):
+    for token in NEWS_BLACKOUT_UTC:
+        if re.fullmatch(r"\d{1,2}:\d{2}", token):
+            hour, minute = map(int, token.split(":"))
+            event = t.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            occurrences = [event + timedelta(days=d) for d in (-1, 0, 1)]
+        else:
+            event = datetime.fromisoformat(token.replace("Z", "+00:00"))
+            occurrences = [event.astimezone(UTC) if event.tzinfo else event.replace(tzinfo=UTC)]
+        if any(
+            -NEWS_BEFORE_MIN * 60 <= (t - e).total_seconds() <= NEWS_AFTER_MIN * 60 for e in occurrences
+        ):
+            return True
+    return False
+
+
+def blocked_time(t):
+    _, quiet, weekend = session_info(t)
+    return quiet or weekend or in_news_blackout(t)
+
+
+def validate_settings():
+    if not SYMBOLS or not (TOKEN and CHAT and API_KEY and LLM_MODEL):
+        raise ValueError("Для --run укажите TG_BOT_TOKEN, TG_CHAT_ID, LLM_API_KEY, SYMBOLS и модель.")
+    if not re.fullmatch(r"-?\d+", CHAT) or (CHAT.startswith("-") and not ADMIN.isdigit()):
+        raise ValueError("Укажите числовой TG_CHAT_ID и для групп также TG_ADMIN_ID.")
+    url = urlsplit(LLM_URL)
+    if url.scheme != "https" or not url.hostname or url.username or url.password:
+        raise ValueError("Проверьте HTTPS-адрес LLM_URL.")
+    if not (
+        0 <= MIN_SCORE <= 100
+        and 0 < MIN_RR < math.inf
+        and 0 < MIN_STOP_PCT < 100
+        and 0 < ACCOUNT_SIZE < math.inf
+        and 0 < RISK_PER_TRADE_PCT <= 100
+        and 0 <= MAX_CANDIDATE_CORR <= 1
+        and 0 <= HEARTBEAT_HOUR_UTC < 24
+        and QUIET_HOURS_UTC <= set(range(24))
+        and 0 < LEVERAGE
+        and TIME_STOP_HOURS > 0
+        and min(
+            COOLDOWN_MIN,
+            MAX_SIGNALS_PER_DAY,
+            MAX_SIGNALS_PER_RUN,
+            NEAR_ALERT_MARGIN,
+            NEAR_ALERT_MIN_GAP,
+            NEWS_BEFORE_MIN,
+            NEWS_AFTER_MIN,
+        )
+        >= 0
+    ):
+        raise ValueError("Проверьте параметры риска, времени и лимиты.")
+    in_news_blackout(utcnow())
+
+
+def counts():
     return {
-        "last_signals": {},
-        "daily_counts": {},
-        "oi_history": {},
-        "funding_history": {},
-        "open_signals": {},
-        "stats": {
-            "total_signals": 0, "closed_total": 0,
-            "wins": 0, "losses": 0, "timeouts": 0,
-            "tp1_hits": 0, "tp2_hits": 0,
-            "by_strategy": {}
-        },
-        "paused": False,
-        "tg_offset": None,
-        "last_backup_date": None,
-        "last_heartbeat_date": None,
-        "last_near_alert": {},
-        "near_misses": {},
-        "consecutive_failures": 0,
-        "last_run_utc": None
+        k: 0
+        for k in (
+            "closed_total",
+            "wins",
+            "losses",
+            "flat",
+            "timeouts",
+            "tp1_hits",
+            "tp2_hits",
+            "unfilled",
+            "ambiguous",
+            "gross_r",
+        )
     }
 
+
+def default_state():
+    return dict(
+        schema=2,
+        last_signals={},
+        daily_counts={},
+        oi_history={},
+        funding_history={},
+        open_signals={},
+        stats=dict(counts(), total_signals=0, by_strategy={}),
+        paused=False,
+        tg_offset=0,
+        last_backup_date=None,
+        last_heartbeat_date=None,
+        last_near_alert={},
+        near_misses={},
+        consecutive_failures=0,
+        last_run_utc=None,
+        results_pending=[],
+    )
+
+
 def load_state():
-    if not os.path.exists(STATE_PATH):
+    path = DATA / "state.json"
+    if not path.exists():
+        if any((DATA / name).exists() for name in ("signals_log.csv", "results_log.csv", "state.tmp")):
+            raise ValueError(
+                "Есть журналы или незавершённая запись без state.json. Проверьте резервную копию."
+            )
         return default_state()
-    try:
-        with open(STATE_PATH, "r", encoding="utf-8") as f:
-            s = json.load(f)
-        base = default_state()
-        for k, v in base.items():
-            if k not in s:
-                s[k] = v
-        for k in ("stats", "stats"):
-            pass
-        st = s.get("stats", {})
-        for k, v in base["stats"].items():
-            if k not in st:
-                st[k] = v
-        s["stats"] = st
-        return s
-    except Exception as e:
-        print("load_state error:", e)
-        return default_state()
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or state.get("schema") != 2:
+        raise ValueError("Неизвестная версия state.json. Выберите отдельный DATA_DIR.")
+    for key, value in default_state().items():
+        if key not in state or (value is not None and type(state[key]) is not type(value)):
+            raise ValueError("Некорректный state.json, поле " + key)
+    if not default_state()["stats"].keys() <= state["stats"].keys():
+        raise ValueError("Неполная статистика в state.json")
+    return state
+
 
 def save_state(state):
-    try:
-        with open(STATE_PATH, "w", encoding="utf-8") as f:
-            json.dump(state, f)
-    except Exception as e:
-        print("save_state error:", e)
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = DATA / "state.tmp"
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, allow_nan=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, DATA / "state.json")
 
-def write_csv(path, fields, row):
-    try:
-        exists = os.path.exists(path) and os.path.getsize(path) > 0
-        with open(path, "a", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
-            if not exists:
-                w.writeheader()
-            w.writerow(row)
-    except Exception as e:
-        print("write_csv error:", e)
 
-def write_log_row(row):
-    write_csv(LOG_CSV, LOG_FIELDS, row)
+@contextmanager
+def run_lock():
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (DATA / "bot.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
 
-def write_result_row(row):
-    write_csv(RESULTS_CSV, RESULT_FIELDS, row)
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
 
-# ---------- РЕТРАИ И ДАННЫЕ ----------
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("Каталог занят другим запуском или недоступен.") from exc
+        yield
 
-def retry(fn, *args, retries=2, delay=2, **kwargs):
-    last_err = None
-    for attempt in range(retries + 1):
+
+def write_csv(name, fields, row):
+    file = DATA / name
+    header = not file.exists() or not file.stat().st_size
+    clean = dict(row)
+    if str(clean.get("reason", "")).lstrip().startswith(("=", "+", "-", "@")):
+        clean["reason"] = "'" + clean["reason"]
+    with file.open("a", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        if header:
+            writer.writeheader()
+        writer.writerow(clean)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def flush_results(state):
+    if not state["results_pending"]:
+        return
+    path = DATA / "results_log.csv"
+    seen = set()
+    if path.exists():
+        with path.open(encoding="utf-8", newline="") as f:
+            seen = {(r["symbol"], r["ts_sent"]) for r in csv.DictReader(f)}
+    for row in state["results_pending"]:
+        key = (row["symbol"], row["ts_sent"])
+        if key not in seen:
+            write_csv(path.name, RESULT_FIELDS, row)
+            seen.add(key)
+    state["results_pending"].clear()
+    save_state(state)
+
+
+def backup_if_needed(state, t):
+    today = t.date().isoformat()
+    if state["last_backup_date"] == today:
+        return
+    folder = DATA / "backups"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    for name in ("state.json", "signals_log.csv", "results_log.csv"):
+        if (DATA / name).exists():
+            shutil.copyfile(DATA / name, folder / f"{name}.{today}")
+        for item in folder.glob(name + ".????-??-??"):
+            try:
+                date = datetime.strptime(item.name[-10:], "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if date <= t.date() - timedelta(days=7):
+                item.unlink()
+    state["last_backup_date"] = today
+
+
+def retry(fn, *args, **kwargs):
+    for i in range(3):
         try:
             return fn(*args, **kwargs)
-        except Exception as e:
-            last_err = e
-            if attempt < retries:
-                time.sleep(delay + attempt * 2)
-    raise last_err
+        except ccxt.NetworkError:
+            if i == 2:
+                raise
+            time.sleep(2**i)
 
-def fetch(symbol, tf, limit=200):
-    def _call():
-        raw = EX.fetch_ohlcv(symbol, timeframe=tf, limit=limit)
-        return pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
-    return retry(_call, retries=2)
 
-def resample_ohlcv(df, rule):
-    df = df.copy()
-    df["dt"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
-    df = df.set_index("dt")
-    funcs = {"ts": "first", "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+def exchange():
+    ex = ccxt.mexc({"options": {"defaultType": "swap"}, "enableRateLimit": True, "timeout": 15000})
+    retry(ex.load_markets)
+    return ex
+
+
+def market(ex, sym):
+    unified = f"{canonical(sym)[:-4]}/USDT:USDT"
+    m = ex.market(unified)
+    if not (
+        m.get("swap")
+        and m.get("linear")
+        and m.get("settle") == "USDT"
+        and m.get("symbol") == unified
+        and m.get("active") is not False
+    ):
+        raise ValueError(f"Нет активного контракта {unified}")
+    return unified
+
+
+def clean_bars(raw, tf, asof_ms):
+    df = pd.DataFrame(raw, columns=COLUMNS).apply(pd.to_numeric, errors="raise")
+    if df.empty:
+        return df
+    if not np.isfinite(df.to_numpy(dtype=float)).all():
+        raise ValueError("Пустые значения OHLCV")
+    df["ts"] = df["ts"].astype("int64")
+    df = df.drop_duplicates("ts", keep="last").sort_values("ts")
+    if tf == "1M":
+        end = pd.to_datetime(df.ts, unit="ms", utc=True) + pd.DateOffset(months=1)
+        df = df[end <= pd.Timestamp(asof_ms, unit="ms", tz="UTC")]
+    else:
+        df = df[df.ts + ccxt.Exchange.parse_timeframe(tf) * 1000 <= asof_ms]
+    if (
+        (df.low <= 0)
+        | (df.volume < 0)
+        | (df.low > df[["open", "close"]].min(axis=1))
+        | (df.high < df[["open", "close"]].max(axis=1))
+    ).any():
+        raise ValueError("Некорректный диапазон OHLCV")
+    return df.reset_index(drop=True)
+
+
+def fetch(ex, sym, tf, limit, asof_ms):
+    raw = retry(
+        ex.fetch_ohlcv, market(ex, sym), timeframe=tf, limit=limit + 2, params={"until": asof_ms}
+    )
+    return clean_bars(raw, tf, asof_ms).tail(limit).reset_index(drop=True)
+
+
+def aggregate(df, tf):
+    """Равномерные 1h -> 6h/12h, 1d -> календарные недели и месяцы UTC."""
+    dates = pd.to_datetime(df.ts, unit="ms", utc=True)
+    if tf == "1M":
+        group = dates.dt.normalize() - pd.to_timedelta(dates.dt.day - 1, unit="D")
+    elif tf == "1w":
+        group = dates.dt.normalize() - pd.to_timedelta(dates.dt.weekday, unit="D")
+    else:
+        group = dates.dt.floor(tf)
+    obj = df.groupby(group, sort=True)
+    bars = obj.agg(
+        {"ts": "first", "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+    )
+    expected = bars.index.days_in_month if tf == "1M" else {"1w": 7, "6h": 6, "12h": 12}[tf]
+    bars = bars[obj.size() == expected]
+    return bars.reset_index(drop=True)
+
+
+def frames(ex, sym, at):
+    ms = int(at.timestamp() * 1000)
+    d15 = fetch(ex, sym, "15m", 150, ms)
+    h = fetch(ex, sym, "1h", 740, ms)
+    four = fetch(ex, sym, "4h", 150, ms)
+    days = fetch(ex, sym, "1d", 1000, ms)
+    for table, unit, minimum in ((d15, 900, 96), (h, 3600, 60), (four, 14400, 20), (days, 86400, 1)):
+        step = unit * 1000
+        if (
+            len(table) < minimum
+            or ms - int(table.ts.iloc[-1]) >= 2 * step
+            or not (table.ts.diff().dropna() == step).all()
+        ):
+            raise ValueError(f"Недостаточные, пропущенные или устаревшие свечи {unit} с")
     try:
-        agg = df.resample(rule).agg(funcs).dropna()
-    except Exception:
-        alt = {"M": "ME", "ME": "M"}.get(rule)
-        agg = df.resample(alt).agg(funcs).dropna() if alt else df.resample(rule).agg(funcs).dropna()
-    return agg.reset_index(drop=True)
+        months = fetch(ex, sym, "1M", 60, ms)
+    except (ccxt.BaseError, ValueError):
+        months = pd.DataFrame()
+    if months.empty:
+        months = aggregate(days, "1M")
+    return {
+        "15m": d15,
+        "1h": h.tail(200).reset_index(drop=True),
+        "4h": four,
+        "6h": aggregate(h, "6h").tail(60),
+        "12h": aggregate(h, "12h").tail(60),
+        "1d": days.tail(120),
+        "1w": aggregate(days, "1w").tail(100),
+        "1M": months,
+    }
 
-def fetch_tf(symbol, tf, limit=200):
-    try:
-        if tf == "6h":
-            base = fetch(symbol, "1h", min(limit * 6 + 24, 1000))
-            return resample_ohlcv(base, "6h").tail(limit).reset_index(drop=True)
-        if tf == "12h":
-            base = fetch(symbol, "4h", min(limit * 3 + 12, 1000))
-            return resample_ohlcv(base, "12h").tail(limit).reset_index(drop=True)
-        return fetch(symbol, tf, limit)
-    except Exception:
-        if tf == "1w":
-            base = fetch(symbol, "1d", min(limit * 7 + 14, 1000))
-            return resample_ohlcv(base, "W").tail(limit).reset_index(drop=True)
-        if tf == "1M":
-            base = fetch(symbol, "1d", min(limit * 30 + 30, 1000))
-            return resample_ohlcv(base, "M").tail(limit).reset_index(drop=True)
-        raise
 
-# ---------- СВИНГИ / ТРЕНД ----------
-
-def swings(df, left=3, right=3):
-    h, l = df["high"].values, df["low"].values
-    highs, lows = [], []
-    for i in range(left, len(df) - right):
-        if h[i] == max(h[i-left:i+right+1]):
-            highs.append(h[i])
-        if l[i] == min(l[i-left:i+right+1]):
-            lows.append(l[i])
-    return highs[-3:], lows[-3:]
-
-def all_swings(df, left=3, right=3, lookback=80):
-    sub = df.tail(lookback).reset_index(drop=True)
-    h, l = sub["high"].values, sub["low"].values
-    highs, lows = [], []
-    for i in range(left, len(sub) - right):
-        if h[i] == max(h[i-left:i+right+1]):
-            highs.append((i, float(h[i])))
-        if l[i] == min(l[i-left:i+right+1]):
-            lows.append((i, float(l[i])))
-    return highs, lows
-
-def get_bias(df, left=3, right=3):
-    if df is None or len(df) < (left + right + 2):
-        return "neutral"
-    highs, lows = swings(df, left, right)
-    if len(highs) < 2 or len(lows) < 2:
-        return "neutral"
-    if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
-        return "bullish"
-    if highs[-1] < highs[-2] and lows[-1] < lows[-2]:
-        return "bearish"
-    return "neutral"
-
-# ---------- SMC ДЕТЕКТОРЫ ----------
-
-def detect_sweep(df, left=3, right=2):
-    h, l, c = df["high"].values, df["low"].values, df["close"].values
-    n = len(df)
-    sh, sl = [], []
-    for i in range(left, n - right):
-        if h[i] == max(h[i-left:i+right+1]):
-            sh.append((i, float(h[i])))
-        if l[i] == min(l[i-left:i+right+1]):
-            sl.append((i, float(l[i])))
-    prior_highs = [x for x in sh if x[0] < n - 3]
-    prior_lows = [x for x in sl if x[0] < n - 3]
-    recent_start = max(0, n - 6)
-    bull = None
-    bear = None
-    if prior_lows:
-        lvl = prior_lows[-1][1]
-        for j in range(recent_start, n):
-            if l[j] < lvl and c[j] > lvl:
-                bull = {"level": round(lvl, 8), "candle": j, "low": round(float(l[j]), 8)}
-    if prior_highs:
-        lvl = prior_highs[-1][1]
-        for j in range(recent_start, n):
-            if h[j] > lvl and c[j] < lvl:
-                bear = {"level": round(lvl, 8), "candle": j, "high": round(float(h[j]), 8)}
-    return {"bull": bull, "bear": bear}
-
-def detect_bos(df, left=3, right=2):
-    h, l, c = df["high"].values, df["low"].values, df["close"].values
-    n = len(df)
-    sh, sl = [], []
-    for i in range(left, n - right):
-        if h[i] == max(h[i-left:i+right+1]):
-            sh.append((i, float(h[i])))
-        if l[i] == min(l[i-left:i+right+1]):
-            sl.append((i, float(l[i])))
-    ph = [x for x in sh if x[0] < n - 2]
-    pl = [x for x in sl if x[0] < n - 2]
-    prev_trend = "neutral"
-    if len(ph) >= 2 and len(pl) >= 2:
-        if ph[-1][1] > ph[-2][1] and pl[-1][1] > pl[-2][1]:
-            prev_trend = "bullish"
-        elif ph[-1][1] < ph[-2][1] and pl[-1][1] < pl[-2][1]:
-            prev_trend = "bearish"
-    close = float(c[-1])
-    bull = None
-    bear = None
-    if ph:
-        lvl = ph[-1][1]
-        if close > lvl:
-            bull = {"type": "BOS" if prev_trend == "bullish" else "CHoCH", "level": round(lvl, 8), "close": round(close, 8)}
-    if pl:
-        lvl = pl[-1][1]
-        if close < lvl:
-            bear = {"type": "BOS" if prev_trend == "bearish" else "CHoCH", "level": round(lvl, 8), "close": round(close, 8)}
-    return {"bull": bull, "bear": bear, "prev_trend": prev_trend}
-
-def find_fvg(df, lookback=40):
-    h, l = df["high"].values, df["low"].values
-    n = len(df)
-    out = []
-    start = max(2, n - lookback)
-    for i in range(start, n):
-        if l[i] > h[i-2]:
-            gl, gh = float(h[i-2]), float(l[i])
-            if i + 1 < n:
-                min_after = float(np.min(l[i+1:]))
-                if min_after <= gl:
-                    continue
-                filled = max(0.0, min(1.0, (gh - min_after) / (gh - gl))) if gh > gl else 0.0
-            else:
-                filled = 0.0
-            out.append({"type": "bull", "low": round(gl, 8), "high": round(gh, 8), "idx": i, "filled_pct": round(filled, 2)})
-        if h[i] < l[i-2]:
-            gl, gh = float(h[i]), float(l[i-2])
-            if i + 1 < n:
-                max_after = float(np.max(h[i+1:]))
-                if max_after >= gh:
-                    continue
-                filled = max(0.0, min(1.0, (max_after - gl) / (gh - gl))) if gh > gl else 0.0
-            else:
-                filled = 0.0
-            out.append({"type": "bear", "low": round(gl, 8), "high": round(gh, 8), "idx": i, "filled_pct": round(filled, 2)})
-    return out[-6:]
-
-def fvg_near_price(fvgs, price, atr_val):
-    for z in fvgs:
-        if z["filled_pct"] >= 0.9:
-            continue
-        mid = (z["low"] + z["high"]) / 2
-        if z["low"] <= price <= z["high"] or abs(price - mid) <= max(2 * atr_val, price * 0.015):
-            return z
-    return None
-
-def detect_order_blocks(df, lookback=80):
-    sub = df.tail(lookback).reset_index(drop=True)
-    n = len(sub)
-    if n < 15:
-        return {"bull": [], "bear": []}
-    atr_val = atr_series(sub, 14).iloc[-1]
-    if pd.isna(atr_val) or atr_val <= 0:
-        atr_val = float(sub["close"].iloc[-1]) * 0.01
-    bull_obs, bear_obs = [], []
-    for i in range(2, n - 3):
-        o = float(sub.loc[i, "open"]); c = float(sub.loc[i, "close"])
-        h = float(sub.loc[i, "high"]); l = float(sub.loc[i, "low"])
-        if c < o:
-            max_next = float(sub.loc[i+1:i+3, "high"].max())
-            if max_next > h + 0.5 * atr_val:
-                bull_obs.append({"low": round(l, 8), "high": round(max(o, c), 8), "idx": i})
-        if c > o:
-            min_next = float(sub.loc[i+1:i+3, "low"].min())
-            if min_next < l - 0.5 * atr_val:
-                bear_obs.append({"low": round(min(o, c), 8), "high": round(h, 8), "idx": i})
-    return {"bull": bull_obs[-6:], "bear": bear_obs[-6:]}
-
-def zone_near_price(zones, price, atr_val):
-    for z in reversed(zones):
-        pad = max(0.5 * atr_val, price * 0.003)
-        if z["low"] - pad <= price <= z["high"] + pad:
-            return z
-    return None
-
-def detect_eqh_eql(df, lookback=80, tol_pct=0.3):
-    highs, lows = all_swings(df, 3, 3, lookback)
-    def cluster(levels):
-        pools = []
-        used = [False] * len(levels)
-        for i in range(len(levels)):
-            if used[i]:
-                continue
-            idxs = [i]
-            for j in range(i + 1, len(levels)):
-                if levels[i][1] > 0 and abs(levels[j][1] - levels[i][1]) / levels[i][1] * 100 <= tol_pct:
-                    idxs.append(j)
-                    used[j] = True
-            used[i] = True
-            if len(idxs) >= 2:
-                vals = [levels[k][1] for k in idxs]
-                pools.append({"level": round(float(np.mean(vals)), 8), "count": len(vals)})
-        return pools
-    eqh = cluster(highs)
-    eql = cluster(lows)
-    recent = df.tail(6)
-    eqh_swept = False
-    eql_swept = False
-    if eqh:
-        lvl = eqh[-1]["level"]
-        if (recent["high"] > lvl).any() and float(recent["close"].iloc[-1]) < lvl:
-            eqh_swept = True
-    if eql:
-        lvl = eql[-1]["level"]
-        if (recent["low"] < lvl).any() and float(recent["close"].iloc[-1]) > lvl:
-            eql_swept = True
-    return {"eqh": eqh[-3:], "eql": eql[-3:], "eqh_swept": eqh_swept, "eql_swept": eql_swept}
-
-# ---------- ИНДИКАТОРЫ ----------
-
+# Индикаторы и структура рынка
 def atr_series(df, n=14):
-    tr = pd.concat([
-        df["high"] - df["low"],
-        (df["high"] - df["close"].shift()).abs(),
-        (df["low"] - df["close"].shift()).abs(),
-    ], axis=1).max(axis=1)
-    return tr.rolling(n).mean()
+    prev = df.close.shift()
+    return (
+        pd.concat([df.high - df.low, (df.high - prev).abs(), (df.low - prev).abs()], axis=1)
+        .max(axis=1)
+        .rolling(n)
+        .mean()
+    )
+
 
 def ema(df, n):
-    return round(float(df["close"].ewm(span=n, adjust=False).mean().iloc[-1]), 8)
+    return float(df.close.ewm(span=n, adjust=False).mean().iloc[-1])
+
 
 def rsi_series(df, n=14):
-    delta = df["close"].diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1/n, min_periods=n).mean()
-    avg_loss = loss.ewm(alpha=1/n, min_periods=n).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    return (100 - (100 / (1 + rs))).fillna(50.0)
+    delta = df.close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / n, min_periods=n).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / n, min_periods=n).mean()
+    return (100 * gain / (gain + loss).replace(0, np.nan)).fillna(50.0)
+
 
 def macd(df):
-    e12 = df["close"].ewm(span=12, adjust=False).mean()
-    e26 = df["close"].ewm(span=26, adjust=False).mean()
-    line = e12 - e26
-    sig = line.ewm(span=9, adjust=False).mean()
-    hist = line - sig
-    return {"macd": round(float(line.iloc[-1]), 8), "signal": round(float(sig.iloc[-1]), 8), "hist": round(float(hist.iloc[-1]), 8)}
+    line = df.close.ewm(span=12, adjust=False).mean() - df.close.ewm(span=26, adjust=False).mean()
+    signal = line.ewm(span=9, adjust=False).mean()
+    return {
+        k: float(s.iloc[-1]) for k, s in (("macd", line), ("signal", signal), ("hist", line - signal))
+    }
+
 
 def adx_value(df, n=14):
-    if len(df) < n + 5:
-        return 0.0
-    high, low, close = df["high"], df["low"], df["close"]
-    up = high.diff()
-    down = -low.diff()
-    plus_dm = np.where((up > down) & (up > 0), up, 0.0)
-    minus_dm = np.where((down > up) & (down > 0), down, 0.0)
-    tr = pd.concat([
-        high - low,
-        (high - close.shift()).abs(),
-        (low - close.shift()).abs()
-    ], axis=1).max(axis=1)
-    atr = tr.ewm(alpha=1/n, adjust=False).mean()
-    plus_di = 100 * pd.Series(plus_dm, index=df.index).ewm(alpha=1/n, adjust=False).mean() / atr.replace(0, np.nan)
-    minus_di = 100 * pd.Series(minus_dm, index=df.index).ewm(alpha=1/n, adjust=False).mean() / atr.replace(0, np.nan)
-    dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(0)
-    adx_s = dx.ewm(alpha=1/n, adjust=False).mean()
-    val = adx_s.iloc[-1]
-    return round(float(val), 2) if not pd.isna(val) else 0.0
+    up, down = df.high.diff(), -df.low.diff()
 
-def bb_width(df, n=20, k=2):
-    ma = df["close"].rolling(n).mean()
-    std = df["close"].rolling(n).std()
-    upper = ma + k * std
-    lower = ma - k * std
-    width = (upper - lower) / ma.replace(0, np.nan)
-    last_w = float(width.iloc[-1]) if len(width) and not pd.isna(width.iloc[-1]) else 0.0
-    avg_w = float(width.tail(50).mean()) if len(width) >= 50 else last_w
-    ratio = last_w / avg_w if avg_w > 0 else 1.0
-    return {"width": round(last_w, 4), "ratio": round(ratio, 2), "squeeze": ratio < 0.75}
+    def smooth(x):
+        return x.ewm(alpha=1 / n, adjust=False).mean()
 
-def rolling_vwap(df, n=96):
-    tp = (df["high"] + df["low"] + df["close"]) / 3
-    pv = tp * df["volume"]
-    vol_sum = df["volume"].rolling(n).sum().iloc[-1]
-    if vol_sum == 0:
-        return round(float(df["close"].iloc[-1]), 8)
-    return round(float(pv.rolling(n).sum().iloc[-1] / vol_sum), 8)
+    plus = smooth(up.where((up > down) & (up > 0), 0.0))
+    minus = smooth(down.where((down > up) & (down > 0), 0.0))
+    dx = 100 * (plus - minus).abs() / (plus + minus).replace(0, np.nan)
+    return round(float(smooth(dx.fillna(0)).iloc[-1]), 2)
 
-def avg_volume(df, n=20):
-    return float(df["volume"].tail(n).mean())
 
-def detect_rsi_divergence(df, rsi_s, lookback=60, piv=3):
-    sub = df.tail(lookback).reset_index(drop=True)
-    r = rsi_s.tail(lookback).reset_index(drop=True)
-    if len(sub) < 20:
-        return "none"
+def bb_width(df):
+    roll = df.close.rolling(20)
+    w = 4 * roll.std() / roll.mean()
+    avg = float(w.tail(50).mean())
+    ratio = float(w.iloc[-1]) / avg if avg else 1.0
+    return {"ratio": round(ratio, 2), "squeeze": ratio < 0.75}
+
+
+def vwap(df):
+    v = float(df.volume.sum())
+    if df.empty or v <= 0:
+        return None
+    return float((((df.high + df.low + df.close) / 3) * df.volume).sum() / v)
+
+
+def volume_profile(df, bins=24):
+    sub = df.tail(200)
+    low, high = float(sub.low.min()), float(sub.high.max())
+    if len(sub) < 50 or high <= low or not sub.volume.sum():
+        return None
+    hist, edges = np.histogram(
+        (sub.high + sub.low + sub.close) / 3, bins, range=(low, high), weights=sub.volume.astype(float)
+    )
+    left = right = poc = int(np.argmax(hist))
+    vol = hist[poc]
+    while vol < 0.7 * hist.sum() and (left > 0 or right < bins - 1):
+        if left > 0 and (right == bins - 1 or hist[left - 1] >= hist[right + 1]):
+            left -= 1
+            vol += hist[left]
+        else:
+            right += 1
+            vol += hist[right]
+    val, vah = float(edges[left]), float(edges[right + 1])
+    price = float(sub.close.iloc[-1])
+    return {
+        "poc": float((edges[poc] + edges[poc + 1]) / 2),
+        "val": val,
+        "vah": vah,
+        "position": "above_vah" if price > vah else "below_val" if price < val else "in_va",
+    }
+
+
+def all_swings(df, left=3, right=3, lookback=None):
+    sub = df if lookback is None else df.tail(lookback)
+    h, low = sub.high.to_numpy(), sub.low.to_numpy()
     highs, lows = [], []
-    for i in range(piv, len(sub) - piv):
-        if sub["high"].iloc[i] == sub["high"].iloc[i-piv:i+piv+1].max():
-            highs.append((i, float(sub["high"].iloc[i]), float(r.iloc[i])))
-        if sub["low"].iloc[i] == sub["low"].iloc[i-piv:i+piv+1].min():
-            lows.append((i, float(sub["low"].iloc[i]), float(r.iloc[i])))
-    if len(lows) >= 2:
-        l1, l2 = lows[-2], lows[-1]
-        if l2[0] - l1[0] >= 5 and l2[1] < l1[1] * 0.999 and l2[2] > l1[2] + 2:
+    for i in range(left, len(sub) - right):
+        if h[i] == max(h[i - left : i + right + 1]):
+            highs.append((i, float(h[i])))
+        if low[i] == min(low[i - left : i + right + 1]):
+            lows.append((i, float(low[i])))
+    return highs, lows
+
+
+def direction(highs, lows):
+    if min(len(highs), len(lows)) >= 2:
+        if highs[-1][1] > highs[-2][1] and lows[-1][1] > lows[-2][1]:
             return "bullish"
-    if len(highs) >= 2:
-        h1, h2 = highs[-2], highs[-1]
-        if h2[0] - h1[0] >= 5 and h2[1] > h1[1] * 1.001 and h2[2] < h1[2] - 2:
+        if highs[-1][1] < highs[-2][1] and lows[-1][1] < lows[-2][1]:
             return "bearish"
+    return "neutral"
+
+
+def get_bias(df, left=3, right=3):
+    return direction(*all_swings(df, left, right)) if len(df) >= left + right + 2 else "neutral"
+
+
+def divergence(df, rsi):
+    highs, lows = all_swings(df, lookback=60)
+    r = rsi.tail(60).to_numpy()
+    for pts, d, trend in ((lows, 1, "bullish"), (highs, -1, "bearish")):
+        if len(pts) >= 2:
+            (i, a), (j, b) = pts[-2:]
+            if j - i >= 5 and d * (a - b) > a * 0.001 and d * (r[j] - r[i]) > 2:
+                return trend
     return "none"
+
 
 def fib_levels(df):
     sub = df.tail(80)
-    high = float(sub["high"].max())
-    low = float(sub["low"].min())
-    rng = high - low
-    if rng <= 0:
-        return None
+    hi, lo = float(sub.high.max()), float(sub.low.min())
+    span = hi - lo
+    if span <= 0:
+        return {}
     return {
-        "low": round(low, 8),
-        "high": round(high, 8),
-        "bull_zone": [round(high - 0.786 * rng, 8), round(high - 0.618 * rng, 8)],
-        "bear_zone": [round(low + 0.618 * rng, 8), round(low + 0.786 * rng, 8)],
+        "bullish": [hi - 0.786 * span, hi - 0.618 * span],
+        "bearish": [lo + 0.618 * span, lo + 0.786 * span],
     }
 
-# ---------- НОВЫЕ ИНДИКАТОРЫ (п.6) ----------
 
-def volume_profile(df, bins=24):
-    sub = df.tail(200).copy()
-    if len(sub) < 50:
-        return None
-    tp = (sub["high"] + sub["low"] + sub["close"]) / 3
-    lo, hi = float(sub["low"].min()), float(sub["high"].max())
-    if hi <= lo:
-        return None
-    bins_arr = np.linspace(lo, hi, bins + 1)
-    idx = np.clip(np.digitize(tp.values, bins_arr) - 1, 0, bins - 1)
-    vol = sub["volume"].values
-    hist = np.zeros(bins)
-    for i, v in zip(idx, vol):
-        hist[i] += v
-    if hist.sum() <= 0:
-        return None
-    poc_idx = int(np.argmax(hist))
-    poc = round(float((bins_arr[poc_idx] + bins_arr[poc_idx + 1]) / 2), 8)
-    total = hist.sum()
-    included = {poc_idx}
-    cur = hist[poc_idx]
-    left, right = poc_idx - 1, poc_idx + 1
-    while cur < 0.7 * total and (left >= 0 or right < bins):
-        lv = hist[left] if left >= 0 else -1
-        rv = hist[right] if right < bins else -1
-        if lv >= rv and left >= 0:
-            included.add(left); cur += lv; left -= 1
-        elif right < bins:
-            included.add(right); cur += rv; right += 1
-        else:
-            break
-    vah_idx = max(included); val_idx = min(included)
-    vah = round(float(bins_arr[vah_idx + 1]), 8)
-    val = round(float(bins_arr[val_idx]), 8)
-    price = float(sub["close"].iloc[-1])
-    if price > vah:
-        pos = "above_vah"
-    elif price < val:
-        pos = "below_val"
-    else:
-        pos = "in_va"
-    return {"poc": poc, "vah": vah, "val": val, "position": pos}
-
-def anchored_vwap(df, since_ts_ms):
-    sub = df[df["ts"] >= since_ts_ms]
-    if len(sub) == 0:
-        return None
-    tp = (sub["high"] + sub["low"] + sub["close"]) / 3
-    pv = float((tp * sub["volume"]).sum())
-    v = float(sub["volume"].sum())
-    if v <= 0:
-        return None
-    return round(pv / v, 8)
-
-def session_hl(df15, now_utc):
-    day_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
-    start_ms = int(day_start.timestamp() * 1000)
-    sub = df15[df15["ts"] >= start_ms]
-    if len(sub) == 0:
-        return {}
-    def window(df, h1, h2):
-        dts = pd.to_datetime(df["ts"], unit="ms", utc=True)
-        mask = (dts.dt.hour >= h1) & (dts.dt.hour < h2)
-        s = df[mask]
-        if len(s) == 0:
-            return None
-        return {"high": round(float(s["high"].max()), 8), "low": round(float(s["low"].min()), 8)}
-    out = {"asia": window(sub, 0, 8), "london": window(sub, 8, 16), "ny": window(sub, 16, 24)}
-    recent = df15.tail(8)
-    if out.get("asia"):
-        out["asia_high_swept"] = bool((recent["high"] > out["asia"]["high"]).any())
-        out["asia_low_swept"] = bool((recent["low"] < out["asia"]["low"]).any())
-    if out.get("london"):
-        out["london_high_swept"] = bool((recent["high"] > out["london"]["high"]).any())
-        out["london_low_swept"] = bool((recent["low"] < out["london"]["low"]).any())
+def session_hl(df, now):
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    d = df[df.ts >= int(start.timestamp() * 1000)]
+    times = pd.to_datetime(d.ts, unit="ms", utc=True).dt.hour
+    out = {}
+    for name, h in (("asia", 0), ("london", 8), ("ny", 16)):
+        window = d[(times >= h) & (times < h + 8)]
+        if window.empty:
+            continue
+        hi, lo = float(window.high.max()), float(window.low.min())
+        out[name] = {"high": hi, "low": lo}
+        later = d[times >= h + 8].tail(8)
+        out[name + "_high_swept"] = bool((later.high > hi).any())
+        out[name + "_low_swept"] = bool((later.low < lo).any())
     return out
 
-def breakout_retest(df15, atr_val):
-    bos = detect_bos(df15)
+
+def detect_sweep(df):
+    highs, lows = all_swings(df, 3, 2)
+    out = {"bull": None, "bear": None}
+    for side, pts, field, d in (("bull", lows, "low", 1), ("bear", highs, "high", -1)):
+        for j in range(max(0, len(df) - 6), len(df)):
+            prior = [p for i, p in pts if i + 2 < j]
+            if not prior:
+                continue
+            level = prior[-1]
+            wick = float(df[field].iloc[j])
+            if d * (wick - level) < 0 < d * (df.close.iloc[j] - level):
+                out[side] = {"level": level, "candle": j, field: wick}
+    return out
+
+
+def detect_bos(df):
+    highs, lows = all_swings(df.iloc[:-1], 3, 2)
+    trend = direction(highs, lows)
+    price = float(df.close.iloc[-1])
+    out = {"bull": None, "bear": None, "prev_trend": trend}
+    for side, pts, d in (("bull", highs, 1), ("bear", lows, -1)):
+        if pts and d * (price - pts[-1][1]) > 0:
+            out[side] = {
+                "type": "BOS" if trend == side + "ish" else "CHoCH",
+                "level": pts[-1][1],
+                "idx": pts[-1][0],
+                "close": price,
+            }
+    return out
+
+
+def breakout_retest(df, atr):
+    bos = detect_bos(df)
     res = {"bull": False, "bear": False, "level_bull": None, "level_bear": None}
-    h, l, c = df15["high"].values, df15["low"].values, df15["close"].values
-    n = len(df15)
-    if bos["bull"]:
-        lvl = bos["bull"]["level"]
-        res["level_bull"] = lvl
-        for j in range(max(0, n - 12), n):
-            if c[j] > lvl and j + 1 < n:
-                if np.min(l[j+1:]) <= lvl + 0.5 * atr_val and c[-1] > lvl:
-                    res["bull"] = True
-                    break
-    if bos["bear"]:
-        lvl = bos["bear"]["level"]
-        res["level_bear"] = lvl
-        for j in range(max(0, n - 12), n):
-            if c[j] < lvl and j + 1 < n:
-                if np.max(h[j+1:]) >= lvl - 0.5 * atr_val and c[-1] < lvl:
-                    res["bear"] = True
-                    break
+    for side, d, field in (("bull", 1, "low"), ("bear", -1, "high")):
+        if not bos[side]:
+            continue
+        level = bos[side]["level"]
+        res["level_" + side] = level
+        begin = max(len(df) - 12, bos[side]["idx"] + 3)
+        for i in range(begin, len(df) - 1):
+            after = df.iloc[i + 1 :]
+            if d * (df.close.iloc[i] - level) > 0 and (d * (after[field] - level) <= 0.5 * atr).any():
+                res[side] = True
+                break
     return res
 
-def calc_position(entry, stop, account_size, risk_pct, leverage):
-    risk_usd = account_size * risk_pct / 100.0
-    dist = abs(entry - stop)
-    if dist <= 0:
+
+def find_fvg(df):
+    h, low = df.high.to_numpy(), df.low.to_numpy()
+    zones = []
+    for i in range(max(2, len(df) - 40), len(df)):
+        if low[i] > h[i - 2]:
+            kind, a, b = "bull", h[i - 2], low[i]
+            fill = (b - min(low[i + 1 :], default=b)) / (b - a)
+        elif h[i] < low[i - 2]:
+            kind, a, b = "bear", h[i], low[i - 2]
+            fill = (max(h[i + 1 :], default=a) - a) / (b - a)
+        else:
+            continue
+        if fill < 1:
+            zones.append(
+                {
+                    "type": kind,
+                    "low": float(a),
+                    "high": float(b),
+                    "idx": i,
+                    "filled_pct": round(max(0.0, float(fill)), 2),
+                }
+            )
+    return zones[-6:]
+
+
+def detect_order_blocks(df):
+    sub = df.tail(80)
+    out = {"bull": [], "bear": []}
+    atr = float(atr_series(sub).iloc[-1])
+    for i in range(2, len(sub) - 3):
+        row = sub.iloc[i]
+        nxt = sub.iloc[i + 1 : i + 4]
+        if row.close < row.open and nxt.high.max() > row.high + atr * 0.5:
+            out["bull"].append({"low": float(row.low), "high": float(row.open), "idx": i})
+        if row.close > row.open and nxt.low.min() < row.low - atr * 0.5:
+            out["bear"].append({"low": float(row.open), "high": float(row.high), "idx": i})
+    return {k: v[-4:] for k, v in out.items()}
+
+
+def detect_eqh_eql(df):
+    # Опорные уровни должны быть подтверждены до свечей проверки.
+    highs, lows = all_swings(df.iloc[:-6], lookback=80)
+
+    def cluster(pts):
+        groups = []
+        for _, value in pts:
+            for group in groups:
+                if abs(value - group[0]) / group[0] <= 0.003:
+                    group.append(value)
+                    break
+            else:
+                groups.append([value])
+        return [{"level": float(np.mean(g)), "count": len(g)} for g in groups if len(g) >= 2][-2:]
+
+    res = {"eqh": cluster(highs), "eql": cluster(lows)}
+    for key, field, d in (("eqh", "high", -1), ("eql", "low", 1)):
+        res[key + "_swept"] = any(
+            bool(
+                (d * (df[field].tail(6) - p["level"]) < 0).any()
+                and d * (df.close.iloc[-1] - p["level"]) > 0
+            )
+            for p in res[key]
+        )
+    return res
+
+
+def smc_analysis(df):
+    ob = detect_order_blocks(df)
+    return dict(
+        sweep=detect_sweep(df),
+        bos=detect_bos(df),
+        fvg=find_fvg(df),
+        ob_bull=ob["bull"],
+        ob_bear=ob["bear"],
+        **detect_eqh_eql(df),
+    )
+
+
+def smc_flags(parts, price, atr):
+    flags = {key: any(s[key] for s in parts) for key in ("eqh_swept", "eql_swept")}
+    for side, key in (("bull", "eql_swept"), ("bear", "eqh_swept")):
+        sweep = flags[key] or any(s["sweep"][side] for s in parts)
+        bos = any(s["bos"][side] for s in parts)
+        fvg = any(
+            z["type"] == side
+            and z["filled_pct"] < 0.9
+            and (
+                z["low"] <= price <= z["high"]
+                or abs(price - (z["high"] + z["low"]) / 2) <= max(atr * 2, price * 0.015)
+            )
+            for s in parts
+            for z in s["fvg"]
+        )
+        pad = max(0.5 * atr, 0.003 * price)
+        ob = any(z["low"] - pad <= price <= z["high"] + pad for s in parts for z in s["ob_" + side])
+        flags.update(
+            {
+                side + "_sweep": sweep,
+                side + "_bos_choch": bos,
+                side + "_fvg_near": fvg,
+                side + "_ob_near": ob,
+                "smc_" + side + "_ready": sweep and bos and (fvg or ob),
+            }
+        )
+    return flags
+
+
+# Правила anti_liq встроены напрямую.
+def detect_inducement(df15, df1h, price, atr_val):
+    out = {}
+    for side, field, d, num in (("bull", "low", 1, 1), ("bear", "high", -1, 0)):
+        candidates = []
+        for df, limit in ((df15, 4), (df1h, 3)):
+            sub = df.tail(40)
+            pts = all_swings(sub, 3, 2)[num]
+            for i, level in pts[-limit:]:
+                if 0.5 * atr_val <= d * (price - level) <= 3.5 * atr_val:
+                    duration = 900000 if df is df15 else 3600000
+                    candidates.append((level, int(sub.ts.iloc[i + 2]) + duration))
+        out[side + "_level"] = None
+        out[side + "_swept"] = False
+        out[side + "_unswept"] = False
+        if candidates:
+            level, confirmed = min(candidates, key=lambda p: abs(price - p[0]))
+            recent = df15.tail(5)
+            wick = recent.loc[recent.ts >= confirmed, field]
+            swept = bool((d * (wick - level) < 0).any() and d * (price - level) > 0)
+            out[side + "_level"] = level
+            out[side + "_swept"] = swept
+            out[side + "_unswept"] = not swept
+    out["note"] = (
+        "Retail inducement not swept yet" if out["bull_unswept"] or out["bear_unswept"] else ""
+    )
+    return out
+
+
+def check_displacement(df15, df1h, atr15):
+    out = {"bull": False, "bear": False, "body_atr": 0.0, "vol_ratio": 0.0}
+    for i in (-1, -2, -3):
+        row = df15.iloc[i]
+        avg = float(df15.iloc[:i].volume.tail(20).mean())
+        vol = float(row.volume) / avg if avg > 0 else 0
+        body = float(row.close - row.open)
+        if atr15 > 0 and abs(body) >= 1.2 * atr15 and vol >= 1.3:
+            out["bull" if body > 0 else "bear"] = True
+            out.update(body_atr=round(abs(body) / atr15, 2), vol_ratio=round(vol, 2))
+            break
+    avg = float((df1h.high - df1h.low).tail(14).mean())
+    body = float(df1h.close.iloc[-1] - df1h.open.iloc[-1])
+    if avg > 0 and abs(body) >= 1.2 * avg:
+        out["bull" if body > 0 else "bear"] = True
+    return out
+
+
+def evaluate_oi_funding(price, df1h, oi_chg_30m, oi_chg_1h, funding, funding_pctl, funding_extreme):
+    # Как в исходнике, изменение цены по двум закрытым часовым свечам.
+    chg = round(float(df1h.close.iloc[-1] / df1h.close.iloc[-2] - 1) * 100, 2)
+    out = dict(price_chg_1h_pct=chg, penalty_buy=0, penalty_sell=0, block_buy=None, block_sell=None)
+    notes = []
+    oi = oi_chg_1h
+    if oi is not None and abs(chg) > 0.3 and oi < -4:
+        side = "buy" if chg > 0 else "sell"
+        out["penalty_" + side] += 12
+        label = "SHORT_COVERING" if chg > 0 else "LONG_LIQUIDATION"
+        if oi < -8:
+            out["block_" + side] = "BLOCKED_OI_" + label
+        notes.append(label)
+    if oi is not None and abs(chg) > 0.2 and oi > 8:
+        out["penalty_buy"] += 5 if chg > 0 else 8
+        out["penalty_sell"] += 8 if chg > 0 else 5
+        notes.append("LONG_BUILDUP" if chg > 0 else "SHORT_BUILDUP")
+    if funding_extreme and funding:
+        side = "buy" if funding > 0 else "sell"
+        out["penalty_" + side] += 10
+        if funding_pctl is not None and (
+            (funding > 0 and funding_pctl >= 95) or (funding < 0 and funding_pctl <= 5)
+        ):
+            out["block_" + side] = "BLOCKED_FUNDING_CROWD_" + ("LONG" if funding > 0 else "SHORT")
+        notes.append("EXTREME_FUNDING")
+    out["summary"] = " ".join(notes)
+    return out
+
+
+def adjust_stop_away_from_pools(action, entry, stop, eqh_pools, eql_pools, atr_val):
+    original = stop
+    buf = 0.35 * atr_val
+    d = 1 if action == "buy" else -1
+    levels = [float(z["level"]) for z in (eql_pools if d == 1 else eqh_pools)]
+    for level in sorted(levels, reverse=d == 1):
+        if level > 0 and d * (entry - level) > 0 and abs(stop - level) <= buf:
+            stop = d * min(d * stop, d * level - buf)
+    return entry, stop, stop != original
+
+
+# Рыночный контекст
+def update_oi(state, sym, value, ts):
+    if value is None or value <= 0 or not math.isfinite(value):
+        return None, None
+    history = [p for p in state["oi_history"].get(sym, []) if 0 < ts - p["ts"] <= 7200 and p["oi"] > 0]
+
+    def change(seconds):
+        if not history:
+            return None
+        point = min(history, key=lambda p: abs(ts - p["ts"] - seconds))
+        if abs(ts - point["ts"] - seconds) > 300:
+            return None
+        return round((value / point["oi"] - 1) * 100, 2)
+
+    result = change(1800), change(3600)
+    state["oi_history"][sym] = history[-240:] + [{"ts": ts, "oi": value}]
+    return result
+
+
+def funding_percentile(rates, value):
+    if value is None or len(rates) < 20:
         return None
-    qty = risk_usd / dist
-    notional = qty * entry
-    margin = notional / max(1, leverage)
+    arr = np.asarray(rates, dtype=float)
+    return round(100 * float(np.mean(arr < value) + 0.5 * np.mean(arr == value)), 1)
+
+
+def optional(label, fn, default=None):
+    try:
+        return fn()
+    except Exception as exc:
+        print(f"{label} недоступно ({type(exc).__name__})")
+        return default
+
+
+def number(x):
+    if isinstance(x, bool):
+        raise ValueError("Логическое значение вместо числа")
+    n = float(x)
+    if not math.isfinite(n):
+        raise ValueError("Неконечное число")
+    return n
+
+
+def derivatives(ex, state, sym, ts):
+    name = market(ex, sym)
+    info = optional("Тикер " + sym, lambda: ex.fetch_ticker(name)["info"], {})
+    oi = optional("OI " + sym, lambda: number(info["holdVol"]))
+    if oi is None and ex.has.get("fetchOpenInterest"):
+        oi = optional("OI " + sym, lambda: number(ex.fetch_open_interest(name)["openInterestAmount"]))
+    funding = optional("Funding " + sym, lambda: number(info["fundingRate"]))
+    if funding is None:
+        funding = optional("Funding " + sym, lambda: number(ex.fetch_funding_rate(name)["fundingRate"]))
+
+    def rates():
+        rows = ex.fetch_funding_rate_history(name, limit=50)
+        return [number(r["fundingRate"]) for r in rows if r.get("fundingRate") is not None]
+
+    hist = optional("История funding " + sym, rates, [])
+    if hist:
+        state["funding_history"][sym] = {"ts": ts, "rates": hist}
+    else:
+        saved = state["funding_history"].get(sym, {})
+        if ts - saved.get("ts", 0) < 86400:
+            hist = saved["rates"]
+    return funding, funding_percentile(hist, funding), oi, *update_oi(state, sym, oi, ts)
+
+
+def returns(df):
+    return df.set_index("ts").close.pct_change(fill_method=None).dropna().tail(30)
+
+
+def correlation(a, b):
+    if a is None or b is None:
+        return None
+    x, y = a.align(b, join="inner")
+    if len(x) < 20 or x.nunique() < 2 or y.nunique() < 2:
+        return None
+    result = float(x.corr(y))
+    return max(-1.0, min(1.0, result)) if math.isfinite(result) else None
+
+
+def get_json(url):
+    r = requests.get(url, timeout=10)
+    r.raise_for_status()
+    return r.json()
+
+
+def globals_for_run(ex, t):
+    ms = int(t.timestamp() * 1000)
+
+    def btc_trend():
+        daily = get_bias(fetch(ex, "BTCUSDT", "1d", 100, ms))
+        four = get_bias(fetch(ex, "BTCUSDT", "4h", 100, ms))
+        return daily if daily == four else "neutral"
+
+    def sentiment():
+        item = get_json("https://api.alternative.me/fng/?limit=1")["data"][0]
+        return {"value": int(item["value"]), "classification": item.get("value_classification")}
+
     return {
-        "qty": round(qty, 6),
-        "notional": round(notional, 2),
-        "margin": round(margin, 2),
-        "risk_usd": round(risk_usd, 2),
+        "btc_regime": optional("BTC", btc_trend, "neutral"),
+        "fear_greed": optional("F&G", sentiment),
+        "btc_dominance": optional(
+            "BTC dominance",
+            lambda: round(
+                number(
+                    get_json("https://api.coingecko.com/api/v3/global")["data"][
+                        "market_cap_percentage"
+                    ]["btc"]
+                ),
+                2,
+            ),
+        ),
+        "btc_ret": optional("Доходности BTC", lambda: returns(fetch(ex, "BTCUSDT", "15m", 80, ms))),
     }
 
-# ---------- ДЕРИВАТИВЫ / ВНЕШНИЕ ДАННЫЕ ----------
 
-def get_funding(symbol):
+def build_context(sym, t, dfs, deriv, shared):
+    a, h, f = dfs["15m"], dfs["1h"], dfs["4h"]
+    bias = {}
+    for key in TF:
+        p = 2 if key in {"1M", "1w", "12h", "6h"} else 3
+        bias["bias_" + key] = get_bias(dfs[key], p, p)
+    price = float(a.close.iloc[-1])
+    atr_seq = atr_series(a)
+    atr = number(atr_seq.iloc[-1])
+    if atr <= 0:
+        raise ValueError("Нет волатильности")
+    ratio = atr / float(atr_seq.tail(50).mean())
+    vol_state = "low" if ratio < 0.6 else "high" if ratio > 2.5 else "normal"
+    adx, bb, e50 = adx_value(a), bb_width(a), ema(a, 50)
+    regime = (
+        "high_volatility"
+        if vol_state == "high"
+        else "trending_up"
+        if adx >= 22 and price > e50
+        else "trending_down"
+        if adx >= 22 and price < e50
+        else "squeeze"
+        if bb["squeeze"]
+        else "ranging"
+    )
+    a_smc, h_smc = smc_analysis(a), smc_analysis(h)
+    flags = smc_flags([a_smc, h_smc], price, atr)
+    vol_avg = float(a.volume.iloc[-21:-1].mean())
+    vol_ratio = float(a.volume.iloc[-1]) / vol_avg if vol_avg else 0.0
+    r15, rh = rsi_series(a), rsi_series(h)
+    funding, pctl, oi, oi30, oi60 = deriv
+    extreme = bool(
+        funding is not None
+        and (abs(funding) >= 0.0005 or (pctl is not None and (pctl >= 95 or pctl <= 5)))
+    )
+    day = t.replace(hour=0, minute=0, second=0, microsecond=0)
+    week = day - timedelta(days=day.weekday())
+
+    def current_open(start):
+        ms = int(start.timestamp() * 1000)
+        rows = a[a.ts == ms]
+        if rows.empty:
+            rows = h[h.ts == ms]
+        return None if rows.empty else float(rows.open.iloc[0])
+
+    daily, weekly = current_open(day), current_open(week)
+    zone = fib_levels(h).get(bias["bias_1h"])
+    sess = session_info(t)[0]
+    highs, lows = all_swings(a)
+    ret = returns(a)
+    c = dict(
+        symbol=sym,
+        price=price,
+        **bias,
+        confluence={
+            side + "_count": list(bias.values()).count(side + "ish") for side in ("bull", "bear")
+        },
+        regime=regime,
+        adx_15m=adx,
+        bb_width_ratio=bb["ratio"],
+        bb_squeeze=bb["squeeze"],
+        atr_15m=atr,
+        min_stop_pct=MIN_STOP_PCT,
+        min_stop_dist=max(1.5 * atr, price * MIN_STOP_PCT / 100),
+        volatility_state=vol_state,
+        vol_ratio_15m=vol_ratio,
+        vwap_15m_24h=vwap(a.tail(96)),
+        weekly_vwap=vwap(h[h.ts >= int(week.timestamp() * 1000)]) if weekly is not None else None,
+        ema20_15m=ema(a, 20),
+        ema50_15m=e50,
+        rsi_15m=round(float(r15.iloc[-1]), 2),
+        rsi_1h=round(float(rh.iloc[-1]), 2),
+        rsi_div_1h=divergence(h, rh),
+        rsi_div_4h=divergence(f, rsi_series(f)),
+        macd_15m=macd(a),
+        macd_1h=macd(h),
+        ema20_1h=ema(h, 20),
+        ema50_1h=ema(h, 50),
+        funding_rate=funding,
+        funding_percentile=pctl,
+        funding_extreme=extreme,
+        open_interest=oi,
+        oi_change_30m_pct=oi30,
+        oi_change_1h_pct=oi60,
+        btc_corr_15m=correlation(ret, shared["btc_ret"]),
+        btc_regime=shared["btc_regime"],
+        fear_greed=shared["fear_greed"],
+        btc_dominance=shared["btc_dominance"],
+        session=sess,
+        is_prime_session=sess == "prime",
+        daily_open=daily,
+        weekly_open=weekly,
+        near_daily_open=daily is not None and abs(price - daily) <= max(1.5 * atr, 0.015 * price),
+        near_weekly_open=weekly is not None and abs(price - weekly) <= max(2 * atr, 0.02 * price),
+        fib_zone_1h=zone,
+        fib_near=bool(zone and zone[0] - atr <= price <= zone[1] + atr),
+        volume_profile_1h=volume_profile(h),
+        session_hl=session_hl(a, t),
+        breakout_retest=breakout_retest(a, atr),
+        inducement=detect_inducement(a, h, price, atr),
+        displacement=check_displacement(a, h, atr),
+        oi_funding_eval=evaluate_oi_funding(price, h, oi30, oi60, funding, pctl, extreme),
+        smc_flags=flags,
+        smc_15m=a_smc,
+        smc_1h=h_smc,
+        swings_15m={"highs": [v for i, v in highs[-3:]], "lows": [v for i, v in lows[-3:]]},
+        last_candles_15m=a[COLUMNS[1:]].tail(15).to_dict(orient="records"),
+        asof_utc=t.isoformat(),
+        last_bar_ms=int(a.ts.iloc[-1]),
+    )
+    return c, ret
+
+
+def ask_model(c):
+    rules = f"""Ты аналитик swing/intraday на горизонте от часа до нескольких дней. Скальпинг исключён.
+Три стратегии. SMC требует sweep + BOS/CHoCH + FVG или OB, флаг smc_bull_ready для buy, smc_bear_ready для sell.
+При score < 85 для SMC обязателен displacement по направлению и запрещён unswept inducement по направлению.
+TrendPullback требует тренда 1D/4H, отката к EMA20/50 на 1H или 15m и разворота. Исключи ranging.
+Breakout требует пробоя 1H/15m, объёма 15m > 1.5 и удержания уровня. При score < 90 нужен ретест. Исключи ranging.
+Против 1D или 4H нельзя. При score < 85 исключи сделки против 1M и 1W вместе, пяти таймфреймов, BTC или дивергенции 4H.
+Учитывай экстремальные значения Fear & Greed (80 для buy, 20 для sell), OI и funding.
+Числовые штрафы oi_funding_eval применит программа, не вычитай их повторно.
+Учитывай Volume Profile, EMA, VWAP, уровни сессий, открытие дня и недели, Fib 0.618–0.786. Приоритет 12–16 UTC.
+Стоп за экстремумом, расстояние не меньше min_stop_dist. R:R до TP1 >= {MIN_RR}, TP2 дальше по направлению.
+Score 0–100 целый, это оценка условий. Ниже {MIN_SCORE} или при неопределённости выбирай wait.
+Верни только JSON. action buy/sell/wait. strategy SMC/TrendPullback/Breakout/wait. reason кратко на русском.
+Пример {{"action":"wait","strategy":"wait","entry":0,"stop":0,"tp1":0,"tp2":0,"score":0,"reason":"Нет подтверждения"}}"""
+    body = dict(
+        model=LLM_MODEL,
+        temperature=0.1,
+        max_tokens=1200,
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": rules},
+            {"role": "user", "content": json.dumps(c, ensure_ascii=False, allow_nan=False)},
+        ],
+    )
+    if urlsplit(LLM_URL).hostname == "api.deepseek.com":
+        body["thinking"] = {"type": "disabled"}
+    response = requests.post(
+        LLM_URL,
+        headers={"Authorization": "Bearer " + API_KEY},
+        json=body,
+        timeout=60,
+        allow_redirects=False,
+    )
+    response.raise_for_status()
+    choice = response.json()["choices"][0]
+    if choice.get("finish_reason") not in {None, "stop"}:
+        raise ValueError("Незавершённый ответ модели")
+    return json.loads(choice["message"]["content"])
+
+
+def calc_position(entry, stop, account_size, risk_pct, leverage):
+    dist = abs(entry - stop)
+    if dist <= 0 or min(entry, stop, account_size, risk_pct, leverage) <= 0:
+        raise ValueError("Некорректный риск")
+    qty = min(account_size * risk_pct / 100 / dist, account_size * leverage / entry)
+    return dict(qty=qty, notional=qty * entry, margin=qty * entry / leverage, risk_usd=dist * qty)
+
+
+def evaluate(c, signal):
+    if not isinstance(signal, dict):
+        raise ValueError("Ожидался словарь")
+    action = signal.get("action")
+    strategy = signal.get("strategy", "wait")
+    raw = number(signal["score"])
+    if not raw.is_integer() or not 0 <= raw <= 100 or action not in ("buy", "sell", "wait"):
+        raise ValueError("Неверные action или score")
+    oi = c["oi_funding_eval"]
+    penalty = oi.get("penalty_" + action, 0)
+    score = max(0, int(raw) - penalty)
+    flags = c["smc_flags"]
+    row = dict(
+        symbol=c["symbol"],
+        ts_utc=c["asof_utc"],
+        strategy=strategy,
+        action=action,
+        raw_score=int(raw),
+        penalty=penalty,
+        score=score,
+        regime=c["regime"],
+        session=c["session"],
+        smc_bull=flags["smc_bull_ready"],
+        smc_bear=flags["smc_bear_ready"],
+        funding=c["funding_rate"],
+        oi_change_30m=c["oi_change_30m_pct"],
+        fib_near=c["fib_near"],
+        reason=" ".join(str(signal.get("reason", "")).split())[:300],
+    )
+    row.update({tf.upper(): c["bias_" + tf] for tf in TF})
+
+    def result(status):
+        return dict(row, status=status)
+
+    if action == "wait":
+        return result("WAIT")
+    if not isinstance(strategy, str) or strategy not in STRATEGIES:
+        return result("BLOCKED_STRATEGY")
+    if score < MIN_SCORE:
+        return result("BLOCKED_SCORE")
+    d = 1 if action == "buy" else -1
+    side, opp = ("bull", "bear") if d == 1 else ("bear", "bull")
     try:
-        fr = EX.fetch_funding_rate(symbol)
-        return round(float(fr.get("fundingRate", 0)), 6)
-    except Exception:
-        return None
+        entry, stop, tp1, tp2 = (number(signal[k]) for k in ("entry", "stop", "tp1", "tp2"))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return result("BLOCKED_BAD_LEVELS")
+    row.update(entry=entry, stop=stop, tp1=tp1, tp2=tp2)
+    if min(entry, stop, tp1, tp2) <= 0 or not d * stop < d * entry < d * tp1 < d * tp2:
+        return result("BLOCKED_INVALID_LEVELS_" + action.upper())
+    if abs(entry - c["price"]) / c["price"] > 0.03:
+        return result("BLOCKED_ENTRY_FAR")
 
-def get_oi(symbol):
-    try:
-        o = EX.fetch_open_interest(symbol)
-        v = o.get("openInterestAmount")
-        if v is None:
-            v = o.get("openInterestValue")
-        return round(float(v), 2) if v is not None else None
-    except Exception:
-        return None
+    def pools(key):
+        return c["smc_15m"][key][-2:] + c["smc_1h"][key][-2:]
 
-def update_oi(state, symbol, cur_oi):
-    if cur_oi is None:
-        return None, None
-    hist = list(state["oi_history"].get(symbol, []))
-    now_ts = int(time.time())
-    oi_change_30m = None
-    oi_change_1h = None
-    if hist:
-        prev_30 = min(hist, key=lambda x: abs(x["ts"] - (now_ts - 1800)))
-        if prev_30["oi"] > 0 and abs(prev_30["ts"] - (now_ts - 1800)) < 3600:
-            oi_change_30m = round((cur_oi - prev_30["oi"]) / prev_30["oi"] * 100, 2)
-        prev_60 = min(hist, key=lambda x: abs(x["ts"] - (now_ts - 3600)))
-        if prev_60["oi"] > 0 and abs(prev_60["ts"] - (now_ts - 3600)) < 5400:
-            oi_change_1h = round((cur_oi - prev_60["oi"]) / prev_60["oi"] * 100, 2)
-    hist.append({"ts": now_ts, "oi": cur_oi})
-    state["oi_history"][symbol] = hist[-24:]
-    return oi_change_30m, oi_change_1h
+    entry, stop, moved = adjust_stop_away_from_pools(
+        action, entry, stop, pools("eqh"), pools("eql"), c["atr_15m"]
+    )
+    if stop <= 0:
+        return result("BLOCKED_ADJUSTED_STOP")
+    dist = abs(entry - stop)
+    rr = abs(tp1 - entry) / dist
+    stop_pct = dist / entry * 100
+    if not (math.isfinite(rr) and math.isfinite(stop_pct)):
+        return result("BLOCKED_BAD_LEVELS")
+    row.update(stop=stop, stop_adjusted=moved, stop_pct=stop_pct, rr=rr)
+    if dist + entry * 1e-12 < max(c["min_stop_dist"], entry * MIN_STOP_PCT / 100):
+        return result("BLOCKED_STOP_TOO_TIGHT")
+    if rr + 1e-12 < MIN_RR:
+        return result("BLOCKED_RR_LOW")
+    for tf in ("1d", "4h"):
+        if c["bias_" + tf] == opp + "ish":
+            return result("BLOCKED_" + tf.upper())
+    if strategy == "SMC" and not flags["smc_" + side + "_ready"]:
+        return result("BLOCKED_SMC_MISSING_" + side.upper())
+    if strategy == "Breakout":
+        if c["regime"] == "ranging":
+            return result("BLOCKED_BREAKOUT_RANGING")
+        if not flags[side + "_bos_choch"] or c["vol_ratio_15m"] <= 1.5:
+            return result("BLOCKED_BREAKOUT_STRUCTURE_VOLUME")
+        if not c["breakout_retest"][side] and score < 90:
+            return result("BLOCKED_BREAKOUT_NO_RETEST")
+    if strategy == "TrendPullback" and c["regime"] == "ranging":
+        return result("BLOCKED_PULLBACK_RANGING")
+    if score < 85:
+        if c["bias_1M"] == c["bias_1w"] == opp + "ish":
+            return result("BLOCKED_MACRO_1M_1W")
+        if c["confluence"][opp + "_count"] >= 5:
+            return result("BLOCKED_CONFLUENCE_" + opp.upper())
+        if c["btc_regime"] == opp + "ish":
+            return result("BLOCKED_BTC_" + opp.upper() + "ISH")
+        fg = (c["fear_greed"] or {}).get("value", 50)
+        if (d == 1 and fg >= 80) or (d == -1 and fg <= 20):
+            return result("BLOCKED_FEAR_GREED")
+        if c["rsi_div_4h"] == opp + "ish":
+            return result("BLOCKED_DIV_4H")
+        if strategy == "SMC":
+            if c["inducement"][side + "_unswept"]:
+                return result("BLOCKED_IDM_" + side.upper() + "_UNSWEPT")
+            if not c["displacement"][side]:
+                return result("BLOCKED_NO_" + side.upper() + "_DISPLACEMENT")
+        if oi.get("block_" + action):
+            return result(oi["block_" + action])
+        if c["funding_extreme"] and d * (c["funding_rate"] or 0) > 0:
+            return result("BLOCKED_FUNDING_EXTREME")
+    return result("CANDIDATE")
 
-def update_funding(state, symbol, cur_funding):
-    hist = list(state["funding_history"].get(symbol, []))
-    try:
-        fh = EX.fetch_funding_rate_history(symbol, limit=50)
-        rates = [float(x.get("fundingRate", 0)) for x in fh if x.get("fundingRate") is not None]
-        if rates:
-            hist = rates[-80:]
-    except Exception:
-        pass
-    percentile = None
-    if cur_funding is not None:
-        base = hist if hist else [cur_funding]
-        arr = np.array(base)
-        percentile = round(float(np.mean(arr <= cur_funding) * 100), 1)
-        hist.append(float(cur_funding))
-        hist = hist[-100:]
-    state["funding_history"][symbol] = hist
-    return percentile
 
-def get_fear_greed():
-    try:
-        r = requests.get("https://api.alternative.me/fng/?limit=1", timeout=10)
-        d = r.json()["data"][0]
-        return {"value": int(d["value"]), "classification": d.get("value_classification")}
-    except Exception:
-        return None
+# Учёт гипотетических сделок по закрытым минутным свечам после публикации.
+def track_new(row, ts):
+    start = (int(ts) // 60 + 1) * 60
+    return {
+        **{k: row[k] for k in ("symbol", "action", "strategy", "score", "entry", "stop", "tp1", "tp2")},
+        "ts_sent": int(ts),
+        "ts_entry": None,
+        "next_ts": start,
+        "deadline": start + 3600 * TIME_STOP_HOURS,
+        "mfe_pct": 0.0,
+        "mae_pct": 0.0,
+        "tp1_hit": False,
+        "tp1_hit_ts": None,
+    }
 
-def get_btc_dominance():
-    try:
-        r = requests.get("https://api.coingecko.com/api/v3/global", timeout=10)
-        d = r.json()["data"]
-        return round(float(d["market_cap_percentage"]["btc"]), 2)
-    except Exception:
-        return None
 
-def get_btc_regime():
-    try:
-        d1 = fetch("BTCUSDT", "1d", 100)
-        h4 = fetch("BTCUSDT", "4h", 100)
-        b1 = get_bias(d1, 3, 3)
-        b4 = get_bias(h4, 3, 3)
-        if b1 == "bearish" and b4 == "bearish":
-            return "bearish"
-        if b1 == "bullish" and b4 == "bullish":
-            return "bullish"
-        return "neutral"
-    except Exception:
-        return "neutral"
+def advance(s, bars):
+    """Возвращает (итог, события). При пропуске минуты курсор не перескакивает через неё."""
+    events = []
+    d = 1 if s["action"] == "buy" else -1
+    entry = s["entry"]
+    risk = abs(entry - s["stop"])
+    r1 = abs(s["tp1"] - entry) / risk
+    r2 = abs(s["tp2"] - entry) / risk
 
-# ---------- СЕССИИ / НОВОСТИ ----------
+    def excursion(fav, adv):
+        s["mfe_pct"] = max(s["mfe_pct"], fav / entry * 100)
+        s["mae_pct"] = max(s["mae_pct"], adv / entry * 100)
 
-def session_info(now_utc):
-    h = now_utc.hour
-    wd = now_utc.weekday()
-    if wd >= 5:
-        sess = "weekend"
-    elif 12 <= h < 16:
-        sess = "prime"
-    elif 8 <= h < 12:
-        sess = "london"
-    elif 16 <= h < 22:
-        sess = "ny"
-    elif 0 <= h < 8:
-        sess = "asia"
-    else:
-        sess = "late"
-    quiet = h in QUIET_HOURS_UTC
-    weekend_blocked = BLOCK_WEEKENDS and wd >= 5
-    return sess, quiet, weekend_blocked
+    def close(code, gross):
+        return dict(
+            symbol=s["symbol"],
+            ts_sent=iso(s["ts_sent"]),
+            ts_entry=iso(s["ts_entry"]) if s["ts_entry"] is not None else None,
+            ts_closed=iso(s["next_ts"]),
+            result=code,
+            hours_to_result=round((s["next_ts"] - s["ts_sent"]) / 3600, 4),
+            gross_r=None if gross is None else round(gross, 6),
+            mfe_pct=round(s["mfe_pct"], 6),
+            mae_pct=round(s["mae_pct"], 6),
+            **{
+                k: s[k]
+                for k in ("strategy", "action", "entry", "stop", "tp1", "tp2", "score", "tp1_hit")
+            },
+        ), events
 
-def in_news_blackout(now_utc):
-    for tok in NEWS_BLACKOUT_UTC:
-        try:
-            if "T" in tok:
-                dt = datetime.fromisoformat(tok).replace(tzinfo=timezone.utc)
-            else:
-                hh, mm = [int(x) for x in tok.split(":")]
-                dt = now_utc.replace(hour=hh, minute=mm, second=0, microsecond=0)
-            if dt - timedelta(minutes=NEWS_BEFORE_MIN) <= now_utc <= dt + timedelta(minutes=NEWS_AFTER_MIN):
-                return True, tok
-        except Exception:
+    for b in bars.itertuples(index=False):
+        ts = int(b.ts) // 1000
+        if ts < s["next_ts"]:
             continue
-    return False, None
+        if ts != s["next_ts"] or ts >= s["deadline"]:
+            break
+        s["next_ts"] = ts + 60
+        entered_now = s["ts_entry"] is None
+        if entered_now:
+            if not b.low <= entry <= b.high:
+                if s["next_ts"] == s["deadline"]:
+                    return close("UNFILLED", None)
+                continue
+            s["ts_entry"] = ts
+            events.append("ENTRY")
+        high, low = (b.high, b.low) if d == 1 else (b.low, b.high)
+        fav = d * (high - entry)
+        adv = d * (entry - low)
+        hit1 = d * (high - s["tp1"]) >= 0
+        hit2 = d * (high - s["tp2"]) >= 0
+        stop = d * (low - (entry if s["tp1_hit"] else s["stop"])) <= 0
+        # Не угадываем порядок касаний внутри свечи.
+        if entered_now and (stop or hit1):
+            return close("AMBIGUOUS", None)
+        if stop and (hit2 if s["tp1_hit"] else hit1):
+            return close("AMBIGUOUS", None)
+        if stop:
+            if s["tp1_hit"]:
+                return close("BE_AFTER_TP1", 0.5 * r1)
+            excursion(0, risk)
+            return close("STOP", -1.0)
+        if hit1 and not s["tp1_hit"]:
+            s["tp1_hit"] = True
+            s["tp1_hit_ts"] = ts
+            excursion(abs(s["tp1"] - entry), 0)
+            events.append("TP1")
+            if adv >= 0:
+                if not hit2 and d * (b.close - entry) <= 0:
+                    return close("BE_AFTER_TP1", 0.5 * r1)
+                return close("AMBIGUOUS", None)
+        if hit2:
+            excursion(abs(s["tp2"] - entry), 0)
+            return close("TP2", 0.5 * (r1 + r2))
+        # Не включаем экстремумы до входа или после выхода.
+        if entered_now:
+            excursion(d * (b.close - entry), d * (entry - b.close))
+        else:
+            excursion(fav, adv)
+        if s["next_ts"] == s["deadline"]:
+            last = d * (b.close - entry) / risk
+            return close("TIMEOUT", 0.5 * (r1 + last) if s["tp1_hit"] else last)
+    return None, events
 
-# ---------- TELEGRAM КОМАНДЫ ----------
 
-def poll_telegram(state):
-    if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        return
+def book_result(state, row):
+    st = state["stats"]
+    result = row["result"]
+    for bucket in (st, st["by_strategy"].setdefault(row["strategy"], counts())):
+        if row["tp1_hit"]:
+            bucket["tp1_hits"] += 1
+        if result in ("UNFILLED", "AMBIGUOUS"):
+            bucket[result.lower()] += 1
+            continue
+        bucket["closed_total"] += 1
+        r = row["gross_r"]
+        bucket["gross_r"] = round(bucket["gross_r"] + r, 6)
+        bucket["wins" if r > 0 else "losses" if r < 0 else "flat"] += 1
+        if result == "TIMEOUT":
+            bucket["timeouts"] += 1
+        if result == "TP2":
+            bucket["tp2_hits"] += 1
+    state["results_pending"].append(row)
+    del state["open_signals"][row["symbol"]]
+
+
+def update_open_signals(ex, state, t):
+    for sym, old in list(state["open_signals"].items()):
+        s = old.copy()
+        end = min(int(t.timestamp()) // 60 * 60, s["deadline"])
+        events = []
+        result = None
+        try:
+            while s["next_ts"] < end:
+                start = s["next_ts"]
+                until = min(start + 900 * 60, end)
+                raw = retry(
+                    ex.fetch_ohlcv,
+                    market(ex, sym),
+                    timeframe="1m",
+                    since=start * 1000,
+                    limit=901,
+                    params={"end": until - 1},
+                )
+                bars = clean_bars(raw, "1m", until * 1000)
+                result, notes = advance(s, bars)
+                events.extend(notes)
+                if result:
+                    break
+                if start == s["next_ts"]:
+                    print(sym, "Нет непрерывных 1m с", iso(start))
+                    if s.get("gap_at") != start:
+                        s["gap_at"] = start
+                        events.append("GAP")
+                    break
+                s.pop("gap_at", None)
+        except Exception as exc:
+            print(sym, "Ошибка минутных свечей", type(exc).__name__)
+            old["data_failures"] = int(old.get("data_failures", 0)) + 1
+            save_state(state)
+            if old["data_failures"] == 3:
+                send_tg(f"⚠️ {sym} · 3 сбоя загрузки минутных свечей. Результат пока не определён.")
+            continue
+        s.pop("data_failures", None)
+        state["open_signals"][sym] = s
+        if result:
+            book_result(state, result)
+        save_state(state)
+        flush_results(state)
+        messages = []
+        if "GAP" in events:
+            messages.append("Пропуск минутных свечей. Учёт приостановлен до получения данных.")
+        if "ENTRY" in events:
+            messages.append(f"Касание входа {s['entry']}.")
+        if "TP1" in events:
+            messages.append(f"TP1 {s['tp1']}. В модели закрыто 50%, стоп остатка на входе.")
+        if result:
+            value = result["gross_r"]
+            outcome = f"{value:+.3f}R до издержек" if value is not None else "в винрейт не входит"
+            messages.append(
+                f"{result['result']} · {outcome} · {result['hours_to_result']:.2f} ч от сигнала"
+            )
+        if messages:
+            send_tg("Учёт сигнала " + sym + "\n" + "\n".join(messages))
+
+
+# Telegram
+def send_tg(text):
+    """Timestamp подтверждённого сообщения. Не повторяем POST вслепую после тайм-аута."""
     try:
-        offset = state.get("tg_offset")
-        url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/getUpdates"
-        if offset is None:
-            r = requests.get(url, params={"offset": -1}, timeout=10)
-            data = r.json()
-            res = data.get("result", [])
-            if res:
-                state["tg_offset"] = res[-1]["update_id"] + 1
-            return
-        r = requests.get(url, params={"offset": offset, "timeout": 0}, timeout=15)
-        data = r.json()
-        if not data.get("ok"):
-            return
-        for upd in data.get("result", []):
-            state["tg_offset"] = upd["update_id"] + 1
-            msg = upd.get("message") or upd.get("edited_message")
-            if not msg:
-                continue
-            chat_id = str(msg.get("chat", {}).get("id"))
-            if chat_id != str(TG_CHAT_ID):
-                continue
-            text = (msg.get("text") or "").strip().lower()
-            if text.startswith("/status"):
-                send_tg(status_text(state))
-            elif text.startswith("/stats"):
-                send_tg(stats_text(state))
-            elif text.startswith("/pause"):
-                state["paused"] = True
-                send_tg("⏸ Пауза включена. Напиши /resume, чтобы возобновить.")
-            elif text.startswith("/resume"):
-                state["paused"] = False
-                send_tg("▶️ Работа возобновлена.")
-            elif text.startswith("/start"):
-                send_tg("Бот SMC активен. Команды: /status /stats /pause /resume")
-    except Exception as e:
-        print("poll_telegram error:", e)
+        for attempt in range(2):
+            r = requests.post(
+                f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                json={"chat_id": CHAT, "text": text[:3600]},
+                timeout=20,
+                allow_redirects=False,
+            )
+            if r.status_code == 429 and not attempt:
+                delay = int(r.json().get("parameters", {}).get("retry_after", 2))
+                if 0 < delay <= 10:
+                    time.sleep(delay)
+                    continue
+            r.raise_for_status()
+            payload = r.json()
+            if payload.get("ok") is True and payload["result"].get("message_id"):
+                return int(payload["result"].get("date") or time.time())
+            print("Telegram не подтвердил доставку")
+            break
+    except Exception as exc:
+        print("Ошибка Telegram", type(exc).__name__)
+    return None
+
 
 def status_text(state):
-    last = state.get("last_run_utc") or "—"
-    paused = state.get("paused", False)
-    opens = list(state.get("open_signals", {}).keys())
-    lines = [
-        "🔎 Статус",
-        f"Последний запуск: {last}",
-        f"Пауза: {'да' if paused else 'нет'}",
-        f"Лимиты: {MAX_SIGNALS_PER_RUN}/запуск, {MAX_SIGNALS_PER_DAY}/день, MIN_SCORE {MIN_SCORE}, MIN_RR {MIN_RR}",
-        f"Открытые: {', '.join(opens) if opens else 'нет'}",
-        f"Ошибок подряд: {state.get('consecutive_failures', 0)}",
+    opens = [
+        s + (" (ожидание)" if x["ts_entry"] is None else " (вход)")
+        for s, x in state["open_signals"].items()
     ]
-    return "\n".join(lines)
+    return (
+        f"Статус · {state['last_run_utc'] or 'первый запуск'}\n"
+        f"Пауза новых сигналов {'да' if state['paused'] else 'нет'}\n"
+        f"Лимиты {MAX_SIGNALS_PER_RUN} за запуск, {MAX_SIGNALS_PER_DAY} за день UTC\n"
+        f"Score ≥ {MIN_SCORE}, R:R ≥ {MIN_RR}\nОтслеживаю {', '.join(opens) or '0'}\n"
+        f"Сбоев подряд {state['consecutive_failures']}"
+    )
+
 
 def stats_text(state):
-    st = state.get("stats", {})
-    closed = st.get("closed_total", 0)
-    wins = st.get("wins", 0)
-    wr = round(wins / closed * 100, 1) if closed else 0.0
+    st = state["stats"]
+    wr = f"{100 * st['wins'] / st['closed_total']:.1f}%" if st["closed_total"] else "—"
     lines = [
-        "📊 Статистика сигналов",
-        f"Отправлено всего: {st.get('total_signals', 0)}",
-        f"Закрыто: {closed} | Wins: {wins} | Losses: {st.get('losses', 0)} | Timeouts: {st.get('timeouts', 0)}",
-        f"Винрейт: {wr}% | TP1: {st.get('tp1_hits', 0)} | TP2: {st.get('tp2_hits', 0)}",
-        f"Открытых сейчас: {len(state.get('open_signals', {}))}",
+        "Учёт сигналов по свечам · до издержек",
+        f"Отправлено {st['total_signals']}, в работе {len(state['open_signals'])}",
+        f"Закрыто однозначно {st['closed_total']}, из них по времени {st['timeouts']}",
+        f"Плюс {st['wins']} / минус {st['losses']} / ноль {st['flat']}. Винрейт {wr}",
+        f"Без входа {st['unfilled']}, неясный порядок {st['ambiguous']}",
+        f"TP1 в завершённых {st['tp1_hits']}, TP2 {st['tp2_hits']}, сумма {st['gross_r']:+.2f}R",
     ]
-    by = st.get("by_strategy", {})
-    for k, v in by.items():
-        lines.append(f"• {k}: W{v.get('wins',0)}/L{v.get('losses',0)}/T{v.get('timeouts',0)} (TP1 {v.get('tp1',0)}, TP2 {v.get('tp2',0)})")
+    for k, v in st["by_strategy"].items():
+        lines.append(f"{k} · W {v['wins']} / L {v['losses']} / {v['gross_r']:+.2f}R")
     return "\n".join(lines)
 
-def daily_summary_text(state, now_utc):
-    today = now_utc.strftime("%Y-%m-%d")
-    sent_today = state.get("daily_counts", {}).get(today, 0)
-    st = state.get("stats", {})
-    closed = st.get("closed_total", 0)
-    wins = st.get("wins", 0)
-    wr = round(wins / closed * 100, 1) if closed else 0.0
-    lines = [
-        f"🗓 Сводка за {today}",
-        f"Сегодня сигналов: {sent_today}/{MAX_SIGNALS_PER_DAY}",
-        f"Всего закрыто: {closed}, винрейт {wr}%",
-        f"Открытых сделок: {len(state.get('open_signals', {}))}",
-    ]
-    near = state.get("near_misses", {})
-    if near:
-        top = sorted(near.items(), key=lambda kv: kv[1].get("score", 0), reverse=True)[:3]
-        lines.append("Близко к порогу:")
-        for sym, info in top:
-            lines.append(f"• {sym}: score {info.get('score')}")
-    return "\n".join(lines)
 
-# ---------- ОБНОВЛЕНИЕ ОТКРЫТЫХ СИГНАЛОВ (п.1) ----------
+def daily_summary_text(state, t):
+    today = t.date().isoformat()
+    near = sorted(state["near_misses"].items(), key=lambda it: it[1]["score"], reverse=True)
+    return (
+        f"{today} UTC · сигналов сегодня {state['daily_counts'].get(today, 0)}/{MAX_SIGNALS_PER_DAY}\n"
+        + stats_text(state)
+        + "\nБлизко к порогу за сутки · "
+        + (", ".join(f"{s} {info['score']}" for s, info in near[:3]) or "нет")
+    )
 
-def update_open_signals(state, now_utc):
-    for sym in list(state.get("open_signals", {}).keys()):
-        sig = state["open_signals"][sym]
-        try:
-            df = fetch(sym, "15m", 500)
-        except Exception as e:
-            print(f"{sym} open-signal fetch error:", e)
-            continue
-        ts_sent_ms = int(sig["ts_sent"]) * 1000
-        sub = df[df["ts"] >= ts_sent_ms]
-        if len(sub) == 0:
-            continue
 
-        action = sig["action"]
-        entry = sig["entry"]; stop = sig["stop"]
-        tp1 = sig["tp1"]; tp2 = sig.get("tp2") or tp1
-        highs = sub["high"].values
-        lows = sub["low"].values
-        tss = sub["ts"].values
-
-        tp1_hit = bool(sig.get("tp1_hit", False))
-        result = None
-        result_idx = None
-
-        for i in range(len(sub)):
-            hi = float(highs[i]); lo = float(lows[i])
-            if action == "buy":
-                if lo <= stop:
-                    result = "STOP" if not tp1_hit else "STOP_AFTER_TP1"
-                    result_idx = i
-                    break
-                if hi >= tp2:
-                    if not tp1_hit:
-                        tp1_hit = True
-                        sig["tp1_hit"] = True
-                        sig["tp1_hit_ts"] = int(tss[i] // 1000)
-                        state["stats"]["tp1_hits"] = state["stats"].get("tp1_hits", 0) + 1
-                        send_tg(f"🎯 {sym}: TP1 {tp1} достигнут (частично фиксируем)")
-                    result = "TP2"
-                    result_idx = i
-                    break
-                if hi >= tp1 and not tp1_hit:
-                    tp1_hit = True
-                    sig["tp1_hit"] = True
-                    sig["tp1_hit_ts"] = int(tss[i] // 1000)
-                    state["stats"]["tp1_hits"] = state["stats"].get("tp1_hits", 0) + 1
-                    send_tg(f"🎯 {sym}: TP1 {tp1} достигнут (частично фиксируем)")
-            else:
-                if hi >= stop:
-                    result = "STOP" if not tp1_hit else "STOP_AFTER_TP1"
-                    result_idx = i
-                    break
-                if lo <= tp2:
-                    if not tp1_hit:
-                        tp1_hit = True
-                        sig["tp1_hit"] = True
-                        sig["tp1_hit_ts"] = int(tss[i] // 1000)
-                        state["stats"]["tp1_hits"] = state["stats"].get("tp1_hits", 0) + 1
-                        send_tg(f"🎯 {sym}: TP1 {tp1} достигнут (частично фиксируем)")
-                    result = "TP2"
-                    result_idx = i
-                    break
-                if lo <= tp1 and not tp1_hit:
-                    tp1_hit = True
-                    sig["tp1_hit"] = True
-                    sig["tp1_hit_ts"] = int(tss[i] // 1000)
-                    state["stats"]["tp1_hits"] = state["stats"].get("tp1_hits", 0) + 1
-                    send_tg(f"🎯 {sym}: TP1 {tp1} достигнут (частично фиксируем)")
-
-        if action == "buy":
-            max_fav = (float(sub["high"].max()) - entry) / entry * 100
-            max_adv = (entry - float(sub["low"].min())) / entry * 100
-        else:
-            max_fav = (entry - float(sub["low"].min())) / entry * 100
-            max_adv = (float(sub["high"].max()) - entry) / entry * 100
-
-        sig["mfe_pct"] = round(max(float(sig.get("mfe_pct", 0.0)), float(max_fav)), 2)
-        sig["mae_pct"] = round(max(float(sig.get("mae_pct", 0.0)), float(max_adv)), 2)
-
-        age_hours = (now_utc.timestamp() - sig["ts_sent"]) / 3600.0
-        if result is None and age_hours >= TIME_STOP_HOURS:
-            result = "TIMEOUT"
-            result_idx = len(sub) - 1
-
-        if result:
-            ts_closed = int(tss[result_idx] // 1000) if result_idx is not None and result_idx < len(tss) else int(now_utc.timestamp())
-            hours_to_res = round((ts_closed - sig["ts_sent"]) / 3600.0, 2)
-
-            row = {
-                "ts_sent": sig.get("ts_sent_iso"),
-                "ts_closed": datetime.fromtimestamp(ts_closed, tz=timezone.utc).isoformat(),
-                "symbol": sym,
-                "strategy": sig.get("strategy"),
-                "action": action,
-                "entry": entry,
-                "stop": stop,
-                "tp1": tp1,
-                "tp2": tp2,
-                "score": sig.get("score"),
-                "result": result,
-                "tp1_hit": tp1_hit,
-                "hours_to_result": hours_to_res,
-                "mfe_pct": sig["mfe_pct"],
-                "mae_pct": sig["mae_pct"],
-            }
-            write_result_row(row)
-
-            st = state["stats"]
-            st["closed_total"] = st.get("closed_total", 0) + 1
-            if tp1_hit:
-                st["wins"] = st.get("wins", 0) + 1
-            elif result == "STOP":
-                st["losses"] = st.get("losses", 0) + 1
-            else:
-                st["timeouts"] = st.get("timeouts", 0) + 1
-            if result == "TP2":
-                st["tp2_hits"] = st.get("tp2_hits", 0) + 1
-
-            by = st.setdefault("by_strategy", {})
-            bs = by.setdefault(sig.get("strategy", "Unknown"), {"wins": 0, "losses": 0, "timeouts": 0, "tp1": 0, "tp2": 0})
-            if tp1_hit:
-                bs["wins"] += 1
-                bs["tp1"] += 1
-            elif result == "STOP":
-                bs["losses"] += 1
-            else:
-                bs["timeouts"] += 1
-            if result == "TP2":
-                bs["tp2"] += 1
-
-            send_tg(
-                f"📌 Результат: {sym} {action} → {result} "
-                f"({hours_to_res}ч, MFE {sig['mfe_pct']}%, MAE {sig['mae_pct']}%)"
-            )
-            del state["open_signals"][sym]
-
-# ---------- БЭКАПЫ / HEARTBEAT ----------
-
-def backup_if_needed(state, now_utc):
-    today = now_utc.strftime("%Y-%m-%d")
-    if state.get("last_backup_date") == today:
-        return
+def poll_telegram(state):
     try:
-        os.makedirs(BACKUP_DIR, exist_ok=True)
-        for fname in ("state.json", "signals_log.csv", "results_log.csv"):
-            src = os.path.join("/root", fname)
-            if os.path.exists(src):
-                dst = os.path.join(BACKUP_DIR, f"{fname}.{today}")
-                try:
-                    shutil.copy2(src, dst)
-                except Exception as e:
-                    print("backup copy error:", e)
-        cutoff = time.time() - 7 * 24 * 3600
-        for f in os.listdir(BACKUP_DIR):
-            p = os.path.join(BACKUP_DIR, f)
-            try:
-                if os.path.getmtime(p) < cutoff:
-                    os.remove(p)
-            except Exception:
-                pass
-        state["last_backup_date"] = today
-    except Exception as e:
-        print("backup error:", e)
+        r = requests.get(
+            f"https://api.telegram.org/bot{TOKEN}/getUpdates",
+            params={"offset": state["tg_offset"], "timeout": 1},
+            timeout=12,
+            allow_redirects=False,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if data.get("ok") is not True:
+            return False
+        updates = data["result"]
+    except Exception as exc:
+        print("Не удалось получить команды", type(exc).__name__)
+        return False
+    for update in updates:
+        state["tg_offset"] = int(update["update_id"]) + 1
+        msg = update.get("message") or {}
+        if str(msg.get("chat", {}).get("id")) != CHAT:
+            continue
+        if ADMIN and str(msg.get("from", {}).get("id")) != ADMIN:
+            continue
+        word = (msg.get("text") or "").strip().lower().split()
+        if not word:
+            continue
+        cmd = word[0].split("@")[0]
+        if cmd in ("/pause", "/resume"):
+            state["paused"] = cmd == "/pause"
+            save_state(state)
+            send_tg(
+                "Новые сигналы на паузе. Учёт прежних продолжается. /resume"
+                if state["paused"]
+                else "Новые сигналы снова разрешены."
+            )
+        elif cmd == "/status":
+            send_tg(status_text(state))
+        elif cmd == "/stats":
+            send_tg(stats_text(state))
+        elif cmd == "/start":
+            send_tg("SMC · анализ сигналов без ордеров. /status /stats /pause /resume")
+    save_state(state)
+    return len(updates) < 100
 
-# ---------- MAIN ----------
+
+def fmt(num):
+    return "—" if num is None else f"{num:.10g}"
+
+
+def messages(row, c):
+    entry, stop = row["entry"], row["stop"]
+    pos = calc_position(entry, stop, ACCOUNT_SIZE, RISK_PER_TRADE_PCT, LEVERAGE)
+    bull = row["action"] == "buy"
+    side = "bull" if bull else "bear"
+    short = (
+        f"{'🟢' if bull else '🔴'} {row['symbol']} {row['action'].upper()} · {row['strategy']} · {row['score']}/100\n"
+        f"Вход {fmt(entry)} · стоп {fmt(stop)} ({row['stop_pct']:.2f}%)\n"
+        f"TP1 {fmt(row['tp1'])} · TP2 {fmt(row['tp2'])} · R:R {row['rr']:.2f}\n"
+        f"Расчёт ≈ {fmt(pos['qty'])} ед. актива · {pos['notional']:.2f} USDT\n"
+        f"Риск до издержек {pos['risk_usd']:.2f} USDT · маржа ×{LEVERAGE} ≈ {pos['margin']:.2f} USDT\n"
+        f"Модель на {TIME_STOP_HOURS} ч · 50% на TP1, стоп остатка на вход, выход на TP2. Ордеров нет."
+    )
+    vp = c["volume_profile_1h"] or {}
+    flags = c["smc_flags"]
+    extra = [
+        row["symbol"] + " · " + c["asof_utc"],
+        " | ".join(f"{tf} {c['bias_' + tf]}" for tf in TF),
+        f"Тренды {c['confluence']} · {c['regime']} · ADX {c['adx_15m']} · BBx {c['bb_width_ratio']} · {c['session']}",
+        "SMC · "
+        + " / ".join(
+            k + " " + str(flags[side + "_" + k]) for k in ("sweep", "bos_choch", "fvg_near", "ob_near")
+        ),
+        f"EQH {flags['eqh_swept']} · EQL {flags['eql_swept']} · ретест {c['breakout_retest'][side]}",
+        f"IDM unswept {c['inducement'][side + '_unswept']} · импульс {c['displacement'][side]} · сдвиг SL {row['stop_adjusted']}",
+        f"ATR {fmt(c['atr_15m'])} · мин. стоп {fmt(c['min_stop_dist'])} · {c['volatility_state']}",
+        f"VWAP 24ч {fmt(c['vwap_15m_24h'])} / неделя {fmt(c['weekly_vwap'])} · RSI {c['rsi_15m']}",
+        f"Дивергенции 1ч {c['rsi_div_1h']}, 4ч {c['rsi_div_4h']}",
+        f"POC {fmt(vp.get('poc'))} · VAH {fmt(vp.get('vah'))} · VAL {fmt(vp.get('val'))} · {vp.get('position', '—')}",
+        f"Сессии UTC {c['session_hl']}",
+        f"Funding {fmt(c['funding_rate'])} · процентиль {fmt(c['funding_percentile'])} · экстремум {c['funding_extreme']}",
+        f"Изменение OI (%) 30м {fmt(c['oi_change_30m_pct'])} / 1ч {fmt(c['oi_change_1h_pct'])}",
+        f"BTC {c['btc_regime']} · F&G {c['fear_greed'] or '—'} · доминация {fmt(c['btc_dominance'])} · корр. {fmt(c['btc_corr_15m'])}",
+        f"Открытие дня {fmt(c['daily_open'])} / недели {fmt(c['weekly_open'])} · Fib {c['fib_near']}",
+        f"Оценка {row['raw_score']} − {row['penalty']} = {row['score']} · {c['oi_funding_eval']['summary']}",
+        "Комментарий модели · " + row["reason"],
+    ]
+    return short, "\n".join(extra)
+
+
+def eligibility(state, sym, t):
+    if sym in state["open_signals"]:
+        return "BLOCKED_OPEN_POSITION"
+    if t.timestamp() - state["last_signals"].get(sym, 0) < COOLDOWN_MIN * 60:
+        return "BLOCKED_COOLDOWN"
+    if state["daily_counts"].get(t.date().isoformat(), 0) >= MAX_SIGNALS_PER_DAY:
+        return "BLOCKED_DAILY_LIMIT"
+    return None
+
+
+def log(row, status):
+    print(row["symbol"], status)
+    write_csv("signals_log.csv", LOG_FIELDS, dict(row, status=status))
+
+
+def publish(state, candidates):
+    selected = []
+    failures = 0
+    for row, c, ret in sorted(candidates, key=lambda cand: cand[0]["score"], reverse=True):
+        sym = row["symbol"]
+        now = utcnow()
+        code = eligibility(state, sym, now)
+        if len(selected) >= MAX_SIGNALS_PER_RUN:
+            code = "BLOCKED_MAX_PER_RUN"
+        elif state["paused"] or blocked_time(now):
+            code = "BLOCKED_TIME"
+        elif int(now.timestamp() * 1000) >= c["last_bar_ms"] + 2 * 900000:
+            code = "BLOCKED_STALE_CANDLE"
+        if not code:
+            for chosen, other in selected:
+                corr = correlation(ret, other)
+                if corr is None or abs(corr) > MAX_CANDIDATE_CORR:
+                    code = "BLOCKED_CORR_" + chosen
+                    break
+        if code:
+            log(row, code)
+            continue
+        short, full = messages(row, c)
+        ts = send_tg(short)
+        if not ts:
+            log(row, "SEND_FAILED")
+            failures += 1
+            continue
+        day = datetime.fromtimestamp(ts, UTC).date().isoformat()
+        state["last_signals"][sym] = ts
+        state["daily_counts"][day] = state["daily_counts"].get(day, 0) + 1
+        state["stats"]["total_signals"] += 1
+        state["open_signals"][sym] = track_new(row, ts)
+        state["near_misses"].pop(sym, None)
+        selected.append((sym, ret))
+        save_state(state)
+        time.sleep(1.5)
+        details = send_tg(full)
+        log(dict(row, ts_utc=iso(ts)), "SENT" if details else "SENT_SHORT_ONLY")
+    return len(selected), failures
+
+
+def record_failure(state, failed):
+    state["consecutive_failures"] = state["consecutive_failures"] + 1 if failed else 0
+    if state["consecutive_failures"] >= 3 and state["consecutive_failures"] % 3 == 0:
+        send_tg(f"⚠️ Сбоев подряд {state['consecutive_failures']}. Проверьте журнал и доступность API.")
+
+
+def scan(ex, state, t):
+    shared = globals_for_run(ex, t)
+    ts = int(t.timestamp())
+    near_sent = False
+    candidates = []
+    attempted = errors = 0
+    for sym in SYMBOLS:
+        code = eligibility(state, sym, t)
+        if code:
+            log({"symbol": sym, "ts_utc": t.isoformat()}, code)
+            continue
+        attempted += 1
+        stage = "MARKET"
+        try:
+            dfs = frames(ex, sym, t)
+            deriv = derivatives(ex, state, sym, int(time.time()))
+            c, ret = build_context(sym, t, dfs, deriv, shared)
+            stage = "LLM"
+            row = evaluate(c, ask_model(c))
+        except Exception as exc:
+            errors += 1
+            response = getattr(exc, "response", None)
+            detail = f"HTTP {response.status_code}" if response is not None else type(exc).__name__
+            log(dict(symbol=sym, ts_utc=t.isoformat(), reason=detail), stage + "_ERROR")
+            print(sym, detail)
+            continue
+        if row["status"] == "CANDIDATE":
+            candidates.append((row, c, ret))
+            continue
+        log(row, row["status"])
+        score = row["score"]
+        if row["status"] in {"WAIT", "BLOCKED_SCORE"} and MIN_SCORE - 10 <= score < MIN_SCORE:
+            state["near_misses"][sym] = {"score": score, "ts": ts, "regime": c["regime"]}
+            elapsed = ts - state["last_near_alert"].get(sym, 0)
+            if (
+                not near_sent
+                and score >= MIN_SCORE - NEAR_ALERT_MARGIN
+                and elapsed >= NEAR_ALERT_MIN_GAP * 60
+                and not blocked_time(utcnow())
+            ):
+                sent = send_tg(
+                    f"⏳ {sym} · оценка {score}/{MIN_SCORE}, {c['regime']}. Сигнала пока нет."
+                )
+                if sent:
+                    state["last_near_alert"][sym] = sent
+                    near_sent = True
+    save_state(state)
+    sent, failed = publish(state, candidates)
+    return (attempted > 0 and errors == attempted) or (failed > 0 and not sent)
+
+
+def run_once():
+    validate_settings()
+    with run_lock():
+        state = load_state()
+        t = utcnow()
+        if not (DATA / "state.json").exists():
+            save_state(state)
+        backup_if_needed(state, t)
+        flush_results(state)
+        poll_ok = poll_telegram(state)
+        since = (t.date() - timedelta(days=7)).isoformat()
+        state["daily_counts"] = {k: v for k, v in state["daily_counts"].items() if k >= since}
+        state["near_misses"] = {
+            k: v for k, v in state["near_misses"].items() if t.timestamp() - v["ts"] < 86400
+        }
+        analyze = poll_ok and not state["paused"] and not blocked_time(t)
+        failed = not poll_ok
+        needs_scan = analyze and any(not eligibility(state, s, t) for s in SYMBOLS)
+        if state["open_signals"] or needs_scan:
+            try:
+                ex = exchange()
+            except Exception as exc:
+                print("Ошибка загрузки MEXC", type(exc).__name__)
+                record_failure(state, True)
+                state["last_run_utc"] = utcnow().isoformat()
+                save_state(state)
+                return 1
+            update_open_signals(ex, state, t)
+            if analyze:
+                failed = scan(ex, state, t)
+        if not analyze:
+            print("Новые сигналы пропущены · пауза, временной фильтр или сбой getUpdates")
+        if analyze or failed:
+            record_failure(state, failed)
+        day = t.date().isoformat()
+        if t.hour >= HEARTBEAT_HOUR_UTC and state["last_heartbeat_date"] != day and not state["paused"]:
+            if send_tg(daily_summary_text(state, t)):
+                state["last_heartbeat_date"] = day
+        state["last_run_utc"] = utcnow().isoformat()
+        save_state(state)
+        return int(failed)
+
+
+def demo_frames(t):
+    """Искусственные OHLCV. Не являются котировками или прогнозом."""
+
+    def make(idx):
+        x = np.arange(len(idx), dtype=float)
+        close = 100 + np.sin(x * 0.21) + 0.25 * np.cos(x * 0.51)
+        op = np.roll(close, 1)
+        return pd.DataFrame(
+            dict(
+                ts=[int(z.timestamp() * 1000) for z in idx],
+                open=op,
+                high=np.maximum(op, close) + 0.21,
+                low=np.minimum(op, close) - 0.21,
+                close=close,
+                volume=100 + 20 * np.sin(x * 0.18),
+            )
+        )
+
+    def series(tf, count):
+        return make(pd.date_range(end=pd.Timestamp(t).floor(tf), freq=tf, periods=count + 1)[:-1])
+
+    a, h, f, days = series("15min", 150), series("1h", 740), series("4h", 150), series("1D", 1000)
+    return {
+        "15m": a,
+        "1h": h.tail(200).reset_index(drop=True),
+        "4h": f,
+        "1d": days.tail(120),
+        "6h": aggregate(h, "6h").tail(60),
+        "12h": aggregate(h, "12h").tail(60),
+        "1w": aggregate(days, "1w").tail(100),
+        "1M": aggregate(days, "1M"),
+    }
+
+
+def demo():
+    t = datetime(2025, 1, 7, 12, 2, tzinfo=UTC)
+    dfs = demo_frames(t)
+    c, _ = build_context(
+        "DEMOUSDT",
+        t,
+        dfs,
+        (0.0001, 50, 1000, None, None),
+        dict(btc_regime="neutral", btc_ret=None, fear_greed=None, btc_dominance=None),
+    )
+    json.dumps(c, allow_nan=False)
+    row = evaluate(c, {"action": "wait", "strategy": "wait", "score": 0})
+    if row["status"] != "WAIT":
+        raise RuntimeError("Проверка WAIT не прошла")
+    example = dict(
+        symbol="DEMOUSDT",
+        action="buy",
+        strategy="SMC",
+        score=80,
+        entry=100.0,
+        stop=98.0,
+        tp1=104.0,
+        tp2=108.0,
+    )
+    s = track_new(example, int(t.timestamp()))
+    data = [[100, 101, 99, 101], [101, 105, 101, 104], [104, 104, 99, 101]]
+    bars = pd.DataFrame(
+        [[(s["next_ts"] + 60 * i) * 1000, *b, 1.0] for i, b in enumerate(data)], columns=COLUMNS
+    )
+    result, _ = advance(s, bars)
+    if not result or result["result"] != "BE_AFTER_TP1" or result["gross_r"] != 1.0:
+        raise RuntimeError("Проверка частичного выхода не прошла")
+    print(
+        "Офлайн-проверка пройдена. Искусственные свечи, 8 таймфреймов, WAIT, вход → TP1 → безубыток остатка."
+    )
+    print("Нет сетевых запросов и записи состояния. Справка по запуску — --help.")
+    return 0
+
+
+def check_market():
+    ex = exchange()
+    failed = False
+    for sym in dict.fromkeys(["BTCUSDT", *SYMBOLS]):
+        try:
+            t = utcnow()
+            dfs = frames(ex, sym, t)
+            funding, _, oi, _, _ = derivatives(ex, default_state(), sym, int(t.timestamp()))
+            print(
+                sym,
+                market(ex, sym),
+                "закрытых 15m",
+                len(dfs["15m"]),
+                "OI",
+                fmt(oi),
+                "funding",
+                fmt(funding),
+            )
+            if oi is None or funding is None:
+                failed = True
+        except Exception as exc:
+            print(sym, "ошибка", type(exc).__name__)
+            failed = True
+    return int(failed)
+
 
 def main():
-    now_utc = datetime.now(timezone.utc)
-    now_ts = int(now_utc.timestamp())
-    today_key = now_utc.strftime("%Y-%m-%d")
-
-    state = load_state()
-
-    # 1. Команды Telegram (даже в паузе/тихие часы)
-    poll_telegram(state)
-
-    if state.get("paused"):
-        print("PAUSED")
-        save_state(state)
-        return
-
-    # 2. Бэкапы раз в сутки
-    backup_if_needed(state, now_utc)
-
-    sess, quiet_now, weekend_blocked = session_info(now_utc)
-    news_block, news_tok = in_news_blackout(now_utc)
-    if quiet_now or weekend_blocked or news_block:
-        print(f"SKIP RUN: quiet={quiet_now}, weekend={weekend_blocked}, news={news_tok}")
-        save_state(state)
-        return
-
-    # 3. Heartbeat / дневная сводка
-    if state.get("last_heartbeat_date") != today_key and now_utc.hour >= HEARTBEAT_HOUR_UTC:
-        send_tg(daily_summary_text(state, now_utc))
-        state["last_heartbeat_date"] = today_key
-
-    # 4. Обновление открытых сигналов
-    update_open_signals(state, now_utc)
-
-    # 5. Рыночные фильтры (один раз на запуск)
-    btc_regime = get_btc_regime()
-    fear_greed = get_fear_greed()
-    btc_dom = get_btc_dominance()
-
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--demo", action="store_true", help="локальная проверка без ключей и сети")
+    group.add_argument(
+        "--check-market", action="store_true", help="проверить публичные данные MEXC без Telegram и LLM"
+    )
+    group.add_argument(
+        "--run", action="store_true", help="один рабочий цикл, с запросами к API и отправкой в Telegram"
+    )
+    args = parser.parse_args()
     try:
-        df_btc = fetch("BTCUSDT", "15m", 80)
-        btc_ret = df_btc["close"].pct_change().dropna().tail(30).values
-    except Exception:
-        btc_ret = None
-
-    monday = (now_utc - timedelta(days=now_utc.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-    monday_ms = int(monday.timestamp() * 1000)
-
-    candidates = []
-    errors_count = 0
-    near_alert_sent_this_run = False
-
-    for SYMBOL in SYMBOLS:
-        try:
-            df1M = fetch_tf(SYMBOL, "1M", 60)
-            df1w = fetch_tf(SYMBOL, "1w", 100)
-            df1d = fetch_tf(SYMBOL, "1d", 120)
-            df12h = fetch_tf(SYMBOL, "12h", 60)
-            df6h = fetch_tf(SYMBOL, "6h", 60)
-            df4h = fetch_tf(SYMBOL, "4h", 150)
-            df1h = fetch_tf(SYMBOL, "1h", 200)
-            df15 = fetch_tf(SYMBOL, "15m", 150)
-
-            bias_1M = get_bias(df1M, 2, 2)
-            bias_1w = get_bias(df1w, 2, 2)
-            bias_1d = get_bias(df1d, 3, 3)
-            bias_12h = get_bias(df12h, 2, 2)
-            bias_6h = get_bias(df6h, 2, 2)
-            bias_4h = get_bias(df4h, 3, 3)
-            bias_1h = get_bias(df1h, 3, 3)
-
-            bias_list = [bias_1M, bias_1w, bias_1d, bias_12h, bias_6h, bias_4h, bias_1h]
-            bull_count = sum(1 for b in bias_list if b == "bullish")
-            bear_count = sum(1 for b in bias_list if b == "bearish")
-
-            price = float(df15["close"].iloc[-1])
-            atr15_s = atr_series(df15, 14)
-            atr15 = float(atr15_s.iloc[-1])
-            atr_mean = float(atr15_s.tail(50).mean())
-            vol_ratio = (atr15 / atr_mean) if atr_mean > 0 else 1.0
-            vol_state = "low" if vol_ratio < 0.6 else ("high" if vol_ratio > 2.5 else "normal")
-            min_stop_dist = max(1.5 * atr15, price * MIN_STOP_PCT / 100.0)
-
-            adx15 = adx_value(df15, 14)
-            bbw = bb_width(df15, 20, 2)
-            ema50_15 = ema(df15, 50)
-            if vol_state == "high":
-                regime = "high_volatility"
-            elif adx15 >= 22 and price > ema50_15:
-                regime = "trending_up"
-            elif adx15 >= 22 and price < ema50_15:
-                regime = "trending_down"
-            elif bbw["squeeze"]:
-                regime = "squeeze"
-            else:
-                regime = "ranging"
-
-            sweep15 = detect_sweep(df15)
-            bos15 = detect_bos(df15)
-            fvg15 = find_fvg(df15, 40)
-            sweep1h = detect_sweep(df1h)
-            bos1h = detect_bos(df1h)
-            fvg1h = find_fvg(df1h, 40)
-
-            ob15 = detect_order_blocks(df15, 80)
-            ob1h = detect_order_blocks(df1h, 80)
-            eq15 = detect_eqh_eql(df15, 80, 0.3)
-            eq1h = detect_eqh_eql(df1h, 80, 0.3)
-            eqh_swept = bool(eq15["eqh_swept"] or eq1h["eqh_swept"])
-            eql_swept = bool(eq15["eql_swept"] or eq1h["eql_swept"])
-
-            bull_sweep = bool(sweep15["bull"] or sweep1h["bull"] or eql_swept)
-            bear_sweep = bool(sweep15["bear"] or sweep1h["bear"] or eqh_swept)
-            bull_bos = bool(bos15["bull"] or bos1h["bull"])
-            bear_bos = bool(bos15["bear"] or bos1h["bear"])
-
-            bull_fvg_zone = fvg_near_price([z for z in fvg15 + fvg1h if z["type"] == "bull"], price, atr15)
-            bear_fvg_zone = fvg_near_price([z for z in fvg15 + fvg1h if z["type"] == "bear"], price, atr15)
-            bull_ob_zone = zone_near_price(ob15["bull"][-4:] + ob1h["bull"][-4:], price, atr15)
-            bear_ob_zone = zone_near_price(ob15["bear"][-4:] + ob1h["bear"][-4:], price, atr15)
-            bull_fvg = bull_fvg_zone is not None
-            bear_fvg = bear_fvg_zone is not None
-            bull_ob = bull_ob_zone is not None
-            bear_ob = bear_ob_zone is not None
-            smc_bull_ready = bull_sweep and bull_bos and (bull_fvg or bull_ob)
-            smc_bear_ready = bear_sweep and bear_bos and (bear_fvg or bear_ob)
-
-            vol15 = float(df15["volume"].iloc[-1])
-            avg_vol15 = avg_volume(df15, 20)
-            rsi15_s = rsi_series(df15, 14)
-            rsi15 = round(float(rsi15_s.iloc[-1]), 2)
-            rsi1h_s = rsi_series(df1h, 14)
-            rsi1h = round(float(rsi1h_s.iloc[-1]), 2)
-            rsi4h_s = rsi_series(df4h, 14)
-            div1h = detect_rsi_divergence(df1h, rsi1h_s, 60, 3)
-            div4h = detect_rsi_divergence(df4h, rsi4h_s, 60, 3)
-
-            vwap15 = rolling_vwap(df15, 96)
-            weekly_vwap = anchored_vwap(df1h, monday_ms)
-
-            funding = get_funding(SYMBOL)
-            oi_cur = get_oi(SYMBOL)
-            oi_chg_30m, oi_chg_1h = update_oi(state, SYMBOL, oi_cur)
-            funding_pctl = update_funding(state, SYMBOL, funding)
-            funding_extreme = bool(
-                funding is not None and (
-                    abs(funding) >= 0.0005 or
-                    (funding_pctl is not None and (funding_pctl >= 95 or funding_pctl <= 5))
-                )
-            )
-
-            daily_open = round(float(df1d["open"].iloc[-1]), 8) if len(df1d) else None
-            weekly_open = round(float(df1w["open"].iloc[-1]), 8) if len(df1w) else None
-            near_daily_open = bool(daily_open is not None and abs(price - daily_open) <= max(1.5 * atr15, price * 0.015))
-            near_weekly_open = bool(weekly_open is not None and abs(price - weekly_open) <= max(2.0 * atr15, price * 0.02))
-
-            fib = fib_levels(df1h)
-            fib_zone = None
-            if fib:
-                if bias_1h == "bullish":
-                    fib_zone = fib["bull_zone"]
-                elif bias_1h == "bearish":
-                    fib_zone = fib["bear_zone"]
-            fib_near = bool(fib_zone and fib_zone[0] - atr15 <= price <= fib_zone[1] + atr15)
-
-            vp = volume_profile(df1h, 24)
-            session_hl = session_hl(df15, now_utc)
-            retest = breakout_retest(df15, atr15)
-
-            corr = None
-            ret15 = None
-            if len(df15) > 35:
-                ret15 = df15["close"].pct_change().dropna().tail(30).values.tolist()
-            if btc_ret is not None and ret15 is not None and len(btc_ret) == len(ret15):
-                if SYMBOL == "BTCUSDT":
-                    corr = 1.0
-                else:
-                    try:
-                        cval = float(np.corrcoef(np.array(ret15), np.array(btc_ret))[0, 1])
-                        corr = round(cval, 2) if not math.isnan(cval) else None
-                    except Exception:
-                        corr = None
-
-            h15, l15 = swings(df15, 3, 3)
-            context = {
-                "symbol": SYMBOL,
-                "price": price,
-                "bias_1M": bias_1M, "bias_1w": bias_1w, "bias_1d": bias_1d,
-                "bias_12h": bias_12h, "bias_6h": bias_6h, "bias_4h": bias_4h, "bias_1h": bias_1h,
-                "confluence": {"bull_count": bull_count, "bear_count": bear_count},
-                "regime": regime,
-                "adx_15m": adx15,
-                "bb_width_ratio": bbw["ratio"],
-                "bb_squeeze": bbw["squeeze"],
-                "atr_15m": round(atr15, 8),
-                "min_stop_pct": MIN_STOP_PCT,
-                "min_stop_dist": round(min_stop_dist, 8),
-                "volatility_state": vol_state,
-                "vol_ratio_15m": round(vol15 / avg_vol15, 2) if avg_vol15 > 0 else 0,
-                "vwap_15m_24h": vwap15,
-                "weekly_vwap": weekly_vwap,
-                "ema20_15m": ema(df15, 20),
-                "ema50_15m": ema50_15,
-                "rsi_15m": rsi15, "rsi_1h": rsi1h,
-                "rsi_div_1h": div1h, "rsi_div_4h": div4h,
-                "macd_15m": macd(df15), "macd_1h": macd(df1h),
-                "ema20_1h": ema(df1h, 20), "ema50_1h": ema(df1h, 50),
-                "funding_rate": funding,
-                "funding_percentile": funding_pctl,
-                "funding_extreme": funding_extreme,
-                "open_interest": oi_cur,
-                "oi_change_30m_pct": oi_chg_30m,
-                "oi_change_1h_pct": oi_chg_1h,
-                "btc_corr_15m": corr,
-                "btc_regime": btc_regime,
-                "fear_greed": fear_greed,
-                "btc_dominance": btc_dom,
-                "session": sess,
-                "is_prime_session": sess == "prime",
-                "daily_open": daily_open,
-                "weekly_open": weekly_open,
-                "near_daily_open": near_daily_open,
-                "near_weekly_open": near_weekly_open,
-                "fib_zone_1h": fib_zone,
-                "fib_near": fib_near,
-                "volume_profile_1h": vp,
-                "session_hl": session_hl,
-                "breakout_retest": retest,
-                "smc_flags": {
-                    "bull_sweep": bull_sweep, "bear_sweep": bear_sweep,
-                    "bull_bos_choch": bull_bos, "bear_bos_choch": bear_bos,
-                    "bull_fvg_near": bull_fvg, "bear_fvg_near": bear_fvg,
-                    "bull_ob_near": bull_ob, "bear_ob_near": bear_ob,
-                    "eqh_swept": eqh_swept, "eql_swept": eql_swept,
-                    "smc_bull_ready": smc_bull_ready, "smc_bear_ready": smc_bear_ready,
-                },
-                "smc_15m": {
-                    "sweep": sweep15, "bos": bos15, "fvg": fvg15[-4:],
-                    "ob_bull": ob15["bull"][-4:], "ob_bear": ob15["bear"][-4:],
-                    "eqh": eq15["eqh"][-2:], "eql": eq15["eql"][-2:],
-                },
-                "smc_1h": {
-                    "sweep": sweep1h, "bos": bos1h, "fvg": fvg1h[-4:],
-                    "ob_bull": ob1h["bull"][-4:], "ob_bear": ob1h["bear"][-4:],
-                    "eqh": eq1h["eqh"][-2:], "eql": eq1h["eql"][-2:],
-                },
-                "swings_15m": {
-                    "highs": [round(float(x), 8) for x in h15[-3:]],
-                    "lows": [round(float(x), 8) for x in l15[-3:]],
-                },
-                "last_candles_15m": df15[["open", "high", "low", "close", "volume"]].tail(15).to_dict(orient="records"),
-            }
-
-            prompt = f"""
-Ты swing/intraday аналитик. СКАЛЬПИНГ ЗАПРЕЩЁН. Горизонт: от 1 часа до нескольких дней.
-
-СТРАТЕГИИ:
-1) SMC — строго требует Liquidity Sweep (включая sweep EQH/EQL) + BOS/CHoCH + FVG или Order Block рядом с ценой.
-   Для buy: smc_flags.smc_bull_ready=true; для sell: smc_flags.smc_bear_ready=true.
-2) TrendPullback — тренд 1D/4H + откат на 1H/15m к EMA20/50 + разворотная структура. В ranging не входить.
-3) Breakout — пробой swing high/low 1H/15m + объём > 1.5x + удержание. Предпочтительно breakout_retest.bull/bear = true. В ranging запрещён.
-
-ФИЛЬТРЫ:
-- 1D/4H тренд против → запрет (код блокирует).
-- 1M+1W оба против и score<85 → wait.
-- Confluence: если bull_count>=5, не шорти; если bear_count>=5, не лонгуй (score<85 → блок).
-- BTC regime: btc_regime=bearish → не покупай альты (score<85); bullish → не шорти.
-- Fear&Greed: >=80 → осторожно с buy; <=20 → осторожно с sell (score<85).
-- Funding extreme / OI резкий рост → осторожно.
-- Volume Profile: вход у POC/VAH/VAL даёт конфлюэнс; weekly_vwap и сессионные H/L — тоже.
-- Fib 0.618-0.786, Daily/Weekly Open, EMA20/50, VWAP — конфлюэнс повышает score.
-- Session prime (12-16 UTC) — приоритет.
-- Стоп за экстремум и не ближе min_stop_dist (= max(1.5*atr_15m, {MIN_STOP_PCT}% цены)).
-- R:R до TP1 минимум {MIN_RR}. TP2 — следующий уровень или 2×TP1.
-- score 0-100; если < {MIN_SCORE} — wait.
-
-Верни ТОЛЬКО JSON без markdown:
-{{"action":"buy|sell|wait","strategy":"SMC|TrendPullback|Breakout|wait","entry":0,"stop":0,"tp1":0,"tp2":0,"score":0,"reason":""}}
-
-Данные: {json.dumps(context)}
-"""
-
-            r = requests.post(
-                LLM_URL,
-                headers={"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"},
-                json={
-                    "model": LLM_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.1,
-                },
-                timeout=60,
-            )
-            text = r.json()["choices"][0]["message"]["content"]
-            text = text.replace("```json", "").replace("```", "").strip()
-            sig = json.loads(text)
-
-            action = sig.get("action")
-            strategy = sig.get("strategy", "wait")
-            score = int(sig.get("score", 0))
-
-            # near-miss tracking
-            if action not in ("buy", "sell") and score >= MIN_SCORE - 10:
-                state.setdefault("near_misses", {})[SYMBOL] = {
-                    "score": score, "ts": now_ts, "regime": regime
-                }
-                if (
-                    not near_alert_sent_this_run
-                    and score >= MIN_SCORE - NEAR_ALERT_MARGIN
-                    and now_ts - int(state.get("last_near_alert", {}).get(SYMBOL, 0)) >= NEAR_ALERT_MIN_GAP * 60
-                ):
-                    send_tg(
-                        f"⏳ {SYMBOL}: score {score} (порог {MIN_SCORE}) — почти готов, режим {regime}"
-                    )
-                    state.setdefault("last_near_alert", {})[SYMBOL] = now_ts
-                    near_alert_sent_this_run = True
-
-            if action in ("buy", "sell") and score >= MIN_SCORE:
-                try:
-                    entry = float(sig["entry"])
-                    stop = float(sig["stop"])
-                    tp1 = float(sig["tp1"])
-                    tp2 = float(sig.get("tp2", tp1) or tp1)
-                except Exception:
-                    print(f"{SYMBOL}: bad levels")
-                    continue
-
-                stop_pct = abs(entry - stop) / entry * 100 if entry > 0 else 0
-                rr = abs(tp1 - entry) / abs(entry - stop) if abs(entry - stop) > 0 else 0
-
-                base_row = {
-                    "ts_utc": now_utc.isoformat(),
-                    "symbol": SYMBOL,
-                    "status": "",
-                    "strategy": strategy,
-                    "action": action,
-                    "entry": entry,
-                    "stop": stop,
-                    "tp1": tp1,
-                    "tp2": tp2,
-                    "rr": round(rr, 2),
-                    "score": score,
-                    "stop_pct": round(stop_pct, 2),
-                    "regime": regime,
-                    "session": sess,
-                    "1M": bias_1M, "1W": bias_1w, "1D": bias_1d,
-                    "12H": bias_12h, "6H": bias_6h, "4H": bias_4h, "1H": bias_1h,
-                    "smc_bull": smc_bull_ready,
-                    "smc_bear": smc_bear_ready,
-                    "funding": funding,
-                    "oi_change_30m": oi_chg_30m,
-                    "fib_near": fib_near,
-                    "reason": str(sig.get("reason", ""))[:300],
-                }
-
-                def reject(code):
-                    row = dict(base_row)
-                    row["status"] = code
-                    write_log_row(row)
-                    print(f"{SYMBOL}: blocked {code}")
-
-                if SYMBOL in state.get("open_signals", {}):
-                    reject("BLOCKED_OPEN_POSITION")
-                    continue
-                if abs(entry - price) / price > 0.03:
-                    reject("BLOCKED_ENTRY_FAR")
-                    continue
-                if (bias_1d == "bullish" and action == "sell") or (bias_1d == "bearish" and action == "buy"):
-                    reject("BLOCKED_1D")
-                    continue
-                if (bias_4h == "bullish" and action == "sell") or (bias_4h == "bearish" and action == "buy"):
-                    reject("BLOCKED_4H")
-                    continue
-
-                macro_oppose = (
-                    (bias_1M == "bullish" and bias_1w == "bullish" and action == "sell") or
-                    (bias_1M == "bearish" and bias_1w == "bearish" and action == "buy")
-                )
-                if macro_oppose and score < 85:
-                    reject("BLOCKED_MACRO_1M_1W")
-                    continue
-
-                if (action == "buy" and bull_count >= 5 and bear_count >= 5):
-                    pass
-                if action == "buy" and bear_count >= 5 and score < 85:
-                    reject("BLOCKED_CONFLUENCE_BEAR")
-                    continue
-                if action == "sell" and bull_count >= 5 and score < 85:
-                    reject("BLOCKED_CONFLUENCE_BULL")
-                    continue
-
-                if btc_regime == "bearish" and action == "buy" and score < 85:
-                    reject("BLOCKED_BTC_BEARISH")
-                    continue
-                if btc_regime == "bullish" and action == "sell" and score < 85:
-                    reject("BLOCKED_BTC_BULLISH")
-                    continue
-
-                if fear_greed:
-                    fg = fear_greed.get("value", 50)
-                    if fg >= 80 and action == "buy" and score < 85:
-                        reject("BLOCKED_FEAR_GREED_HIGH")
-                        continue
-                    if fg <= 20 and action == "sell" and score < 85:
-                        reject("BLOCKED_FEAR_GREED_LOW")
-                        continue
-
-                if (action == "buy" and div4h == "bearish") or (action == "sell" and div4h == "bullish"):
-                    if score < 85:
-                        reject("BLOCKED_DIV_4H")
-                        continue
-
-                if strategy == "SMC":
-                    if action == "buy" and not smc_bull_ready:
-                        reject("BLOCKED_SMC_MISSING_BULL")
-                        continue
-                    if action == "sell" and not smc_bear_ready:
-                        reject("BLOCKED_SMC_MISSING_BEAR")
-                        continue
-
-                if strategy == "Breakout" and regime == "ranging":
-                    reject("BLOCKED_BREAKOUT_RANGING")
-                    continue
-                if strategy == "Breakout" and not (retest.get("bull") if action == "buy" else retest.get("bear")) and score < 80:
-                    reject("BLOCKED_BREAKOUT_NO_RETEST")
-                    continue
-                if strategy == "TrendPullback" and regime == "ranging" and score < 80:
-                    reject("BLOCKED_PULLBACK_RANGING")
-                    continue
-
-                if funding_extreme:
-                    if (action == "buy" and funding is not None and funding > 0) or (action == "sell" and funding is not None and funding < 0):
-                        if score < 85:
-                            reject("BLOCKED_FUNDING_EXTREME")
-                            continue
-
-                if abs(entry - stop) < min_stop_dist:
-                    reject("BLOCKED_STOP_TOO_TIGHT")
-                    continue
-                if action == "buy" and not (stop < entry < tp1):
-                    reject("BLOCKED_INVALID_LEVELS_BUY")
-                    continue
-                if action == "sell" and not (stop > entry > tp1):
-                    reject("BLOCKED_INVALID_LEVELS_SELL")
-                    continue
-                if rr < MIN_RR:
-                    reject(f"BLOCKED_RR_LOW_{round(rr, 2)}")
-                    continue
-
-                last_ts = int(state["last_signals"].get(SYMBOL, 0))
-                if now_ts - last_ts < COOLDOWN_MIN * 60:
-                    reject("BLOCKED_COOLDOWN")
-                    continue
-
-                pos = calc_position(entry, stop, ACCOUNT_SIZE, RISK_PER_TRADE_PCT, LEVERAGE)
-
-                candidates.append({
-                    "symbol": SYMBOL,
-                    "score": score,
-                    "strategy": strategy,
-                    "action": action,
-                    "entry": entry,
-                    "stop": stop,
-                    "tp1": tp1,
-                    "tp2": tp2,
-                    "rr": rr,
-                    "stop_pct": stop_pct,
-                    "base_row": base_row,
-                    "ret15": ret15,
-                    "pos": pos,
-                    "context_brief": {
-                        "regime": regime, "adx": adx15, "bbx": bbw["ratio"],
-                        "sess": sess, "bias_1M": bias_1M, "bias_1w": bias_1w,
-                        "bias_1d": bias_1d, "bias_12h": bias_12h, "bias_6h": bias_6h,
-                        "bias_4h": bias_4h, "bias_1h": bias_1h,
-                        "bull_sweep": bull_sweep, "bear_sweep": bear_sweep,
-                        "bull_bos": bull_bos, "bear_bos": bear_bos,
-                        "bull_fvg": bull_fvg, "bear_fvg": bear_fvg,
-                        "bull_ob": bull_ob, "bear_ob": bear_ob,
-                        "eqh_swept": eqh_swept, "eql_swept": eql_swept,
-                        "vwap15": vwap15, "weekly_vwap": weekly_vwap,
-                        "rsi15": rsi15, "div1h": div1h, "div4h": div4h,
-                        "atr15": atr15, "min_stop_dist": min_stop_dist, "vol_state": vol_state,
-                        "funding": funding, "funding_pctl": funding_pctl, "funding_extreme": funding_extreme,
-                        "oi_chg_30m": oi_chg_30m, "oi_chg_1h": oi_chg_1h,
-                        "daily_open": daily_open, "weekly_open": weekly_open, "fib_near": fib_near,
-                        "vp": vp, "session_hl": session_hl, "retest": retest,
-                        "btc_regime": btc_regime, "fear_greed": fear_greed, "btc_dom": btc_dom,
-                        "corr": corr, "bull_count": bull_count, "bear_count": bear_count,
-                    },
-                    "reason": sig.get("reason", "")
-                })
-                print(f"{SYMBOL}: CANDIDATE [{strategy}] {action} score={score} rr={rr:.2f} stop={stop_pct:.2f}%")
-            else:
-                print(f"{SYMBOL}: No trade (action={action}, strategy={strategy}, score={score}, regime={regime})")
-
-        except Exception as e:
-            errors_count += 1
-            print(f"{SYMBOL} error:", e)
-
-    # 6. Портфельные лимиты + отправка
-    try:
-        if candidates:
-            candidates.sort(key=lambda c: c["score"], reverse=True)
-            sent_today = int(state.get("daily_counts", {}).get(today_key, 0))
-            remaining_daily = max(0, MAX_SIGNALS_PER_DAY - sent_today)
-            selected = []
-
-            for cand in candidates:
-                row = cand["base_row"]
-                if len(selected) >= MAX_SIGNALS_PER_RUN:
-                    row["status"] = "BLOCKED_MAX_PER_RUN"
-                    write_log_row(row)
-                    print(f"{cand['symbol']}: blocked MAX_PER_RUN")
-                    continue
-                if remaining_daily <= 0:
-                    row["status"] = "BLOCKED_DAILY_LIMIT"
-                    write_log_row(row)
-                    print(f"{cand['symbol']}: blocked DAILY_LIMIT")
-                    continue
-
-                last_ts = int(state["last_signals"].get(cand["symbol"], 0))
-                if now_ts - last_ts < COOLDOWN_MIN * 60:
-                    row["status"] = "BLOCKED_COOLDOWN"
-                    write_log_row(row)
-                    print(f"{cand['symbol']}: blocked COOLDOWN")
-                    continue
-
-                if cand["symbol"] in state.get("open_signals", {}):
-                    row["status"] = "BLOCKED_OPEN_POSITION"
-                    write_log_row(row)
-                    print(f"{cand['symbol']}: blocked OPEN_POSITION")
-                    continue
-
-                corr_block = None
-                if cand.get("ret15") and selected:
-                    for sel in selected:
-                        if sel.get("ret15") and len(sel["ret15"]) == len(cand["ret15"]):
-                            try:
-                                cval = float(np.corrcoef(np.array(cand["ret15"]), np.array(sel["ret15"]))[0, 1])
-                                if not math.isnan(cval) and abs(cval) > MAX_CANDIDATE_CORR:
-                                    corr_block = f"BLOCKED_CORR_{sel['symbol']}_{round(cval, 2)}"
-                                    break
-                            except Exception:
-                                pass
-                if corr_block:
-                    row["status"] = corr_block
-                    write_log_row(row)
-                    print(f"{cand['symbol']}: blocked {corr_block}")
-                    continue
-
-                # Сообщения
-                cb = cand["context_brief"]
-                pos = cand["pos"]
-                action = cand["action"]
-                emoji = "🟢" if action == "buy" else "🔴"
-                short_msg = (
-                    f"{emoji} {cand['symbol']} {action.upper()} [{cand['strategy']}] score {cand['score']}\n"
-                    f"Entry {cand['entry']} | Stop {cand['stop']} (-{cand['stop_pct']:.2f}%) | "
-                    f"TP1 {cand['tp1']} | TP2 {cand['tp2']} | RR {cand['rr']:.2f}"
-                )
-                if pos:
-                    short_msg += (
-                        f"\nPos ≈ {pos['qty']} монет (${pos['notional']}) | "
-                        f"Risk ${pos['risk_usd']} ({RISK_PER_TRADE_PCT}%) | Margin @{LEVERAGE}x ${pos['margin']}"
-                    )
-
-                bull_side = action == "buy"
-                vp = cb.get("vp") or {}
-                shl = cb.get("session_hl") or {}
-                retest = cb.get("retest") or {}
-                full_msg = (
-                    f"{cand['symbol']}\n"
-                    f"Strategy: {cand['strategy']}\n"
-                    f"Action: {action}\n"
-                    f"Entry: {cand['entry']}\n"
-                    f"Stop: {cand['stop']} ({cand['stop_pct']:.2f}%)\n"
-                    f"TP1: {cand['tp1']}\n"
-                    f"TP2: {cand['tp2']}\n"
-                    f"RR: {cand['rr']:.2f} | Score: {cand['score']}\n"
-                    f"1M: {cb['bias_1M']} | 1W: {cb['bias_1w']} | 1D: {cb['bias_1d']}\n"
-                    f"12H: {cb['bias_12h']} | 6H: {cb['bias_6h']} | 4H: {cb['bias_4h']} | 1H: {cb['bias_1h']}\n"
-                    f"Confluence: bull {cb['bull_count']} / bear {cb['bear_count']}\n"
-                    f"Regime: {cb['regime']} (ADX {cb['adx']}, BBx {cb['bbx']}) | Session: {cb['sess']}\n"
-                    f"SMC: sweep={cb['bull_sweep'] if bull_side else cb['bear_sweep']}, "
-                    f"BOS={cb['bull_bos'] if bull_side else cb['bear_bos']}, "
-                    f"FVG={cb['bull_fvg'] if bull_side else cb['bear_fvg']}, "
-                    f"OB={cb['bull_ob'] if bull_side else cb['bear_ob']}, "
-                    f"EQHsweep={cb['eqh_swept']}, EQLsweep={cb['eql_swept']}\n"
-                    f"Retest: bull={retest.get('bull')}, bear={retest.get('bear')}\n"
-                    f"VWAP15: {cb['vwap15']} | WeeklyVWAP: {cb['weekly_vwap']} | RSI15: {cb['rsi15']} | Div1H: {cb['div1h']} | Div4H: {cb['div4h']}\n"
-                    f"VP: POC {vp.get('poc')} VAH {vp.get('vah')} VAL {vp.get('val')} pos {vp.get('position')}\n"
-                    f"Session H/L: asia {shl.get('asia')} london {shl.get('london')}\n"
-                    f"ATR15: {cb['atr15']:.6f} | MinStop: {cb['min_stop_dist']:.6f} | Vol: {cb['vol_state']}\n"
-                    f"Funding: {cb['funding']} (pctl {cb['funding_pctl']}%, extreme={cb['funding_extreme']}) | "
-                    f"OI30m: {cb['oi_chg_30m']}% | OI1h: {cb['oi_chg_1h']}%\n"
-                    f"BTC: {cb['btc_regime']} | F&G: {cb['fear_greed']} | Dom: {cb['btc_dom']} | Corr: {cb['corr']}\n"
-                    f"DailyOpen: {cb['daily_open']} | WeeklyOpen: {cb['weekly_open']} | FibNear: {cb['fib_near']}\n"
-                    f"Reason: {cand['reason']}\n"
-                    f"Plan: 50% at TP1 -> SL to BE; rest to TP2/trailing EMA20 1H; time-stop {TIME_STOP_HOURS}h."
-                )
-
-                send_tg_pair(short_msg, full_msg)
-
-                row["status"] = "SENT"
-                write_log_row(row)
-                state["last_signals"][cand["symbol"]] = now_ts
-                state["daily_counts"][today_key] = int(state["daily_counts"].get(today_key, 0)) + 1
-                remaining_daily -= 1
-                selected.append(cand)
-
-                # open_signals
-                state["open_signals"][cand["symbol"]] = {
-                    "action": action,
-                    "entry": cand["entry"],
-                    "stop": cand["stop"],
-                    "tp1": cand["tp1"],
-                    "tp2": cand["tp2"],
-                    "strategy": cand["strategy"],
-                    "score": cand["score"],
-                    "ts_sent": now_ts,
-                    "ts_sent_iso": now_utc.isoformat(),
-                    "mfe_pct": 0.0,
-                    "mae_pct": 0.0,
-                    "tp1_hit": False,
-                }
-                state["stats"]["total_signals"] = state["stats"].get("total_signals", 0) + 1
-
-                print(f"{cand['symbol']}: SENT score={cand['score']} strategy={cand['strategy']}")
-
-        # чистка старых near_misses
-        nm = state.get("near_misses", {})
-        state["near_misses"] = {k: v for k, v in nm.items() if now_ts - int(v.get("ts", 0)) < 24 * 3600}
-
-        # ошибки подряд
-        if errors_count >= len(SYMBOLS) and len(SYMBOLS) > 0:
-            state["consecutive_failures"] = state.get("consecutive_failures", 0) + 1
-            if state["consecutive_failures"] >= 3:
-                send_tg(f"⚠️ Бот: 3 запуска подряд с ошибками по всем монетам. Проверь лог.")
-                state["consecutive_failures"] = 0
+        if args.run:
+            return run_once()
+        if args.check_market:
+            return check_market()
+        return demo()
+    except (ValueError, RuntimeError) as exc:
+        if args.run and (not TOKEN or not CHAT or not API_KEY):
+            print("Для --run нужны TG_BOT_TOKEN, TG_CHAT_ID и LLM_API_KEY.")
+        elif isinstance(exc, json.JSONDecodeError):
+            print("Повреждённый JSON. Состояние не сброшено.")
         else:
-            state["consecutive_failures"] = 0
+            detail = str(exc)
+            for secret in (TOKEN, API_KEY):
+                if secret:
+                    detail = detail.replace(secret, "***")
+            print("Ошибка", type(exc).__name__, detail[:200])
+        return 1
+    except Exception as exc:
+        print("Ошибка запуска", type(exc).__name__)
+        return 1
 
-        cutoff = (now_utc - timedelta(days=7)).strftime("%Y-%m-%d")
-        state["daily_counts"] = {k: v for k, v in state["daily_counts"].items() if k >= cutoff}
-
-        state["last_run_utc"] = now_utc.isoformat()
-        save_state(state)
-    except Exception as e:
-        print("portfolio error:", e)
-        save_state(state)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
