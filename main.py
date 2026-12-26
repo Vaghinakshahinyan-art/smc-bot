@@ -27,7 +27,9 @@ CHAT = os.getenv("TG_CHAT_ID", "").strip()
 ADMIN = os.getenv("TG_ADMIN_ID", "").strip()
 API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_URL = os.getenv("LLM_URL", "https://api.deepseek.com/chat/completions").strip()
-LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-flash").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+LLM_MODEL_STRONG = os.getenv("LLM_MODEL_STRONG", "deepseek-reasoner").strip()
+STRONG_MAX_PER_RUN = int(os.getenv("STRONG_MAX_PER_RUN", "3"))
 DEFAULT_SYMBOLS = "MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,ZECUSDT"
 
 
@@ -44,6 +46,7 @@ def canonical(s):
 
 SYMBOLS = list(dict.fromkeys(canonical(s) for s in values("SYMBOLS", DEFAULT_SYMBOLS)))
 COOLDOWN_MIN = int(os.getenv("COOLDOWN_MIN", "240"))
+COOLDOWN_AFTER_STOP_MIN = int(os.getenv("COOLDOWN_AFTER_STOP_MIN", str(COOLDOWN_MIN * 2)))
 MIN_SCORE = int(os.getenv("MIN_SCORE", "70"))
 MIN_RR = float(os.getenv("MIN_RR", "2.0"))
 MIN_STOP_PCT = float(os.getenv("MIN_STOP_PCT", "1.2"))
@@ -62,11 +65,13 @@ TIME_STOP_HOURS = int(os.getenv("TIME_STOP_HOURS", "48"))
 HEARTBEAT_HOUR_UTC = int(os.getenv("HEARTBEAT_HOUR_UTC", "20"))
 NEAR_ALERT_MIN_GAP = int(os.getenv("NEAR_ALERT_MIN_GAP", "120"))
 NEAR_ALERT_MARGIN = int(os.getenv("NEAR_ALERT_MARGIN", "5"))
+FEE_PCT_PER_SIDE = float(os.getenv("FEE_PCT_PER_SIDE", "0.02"))
+SLIPPAGE_PCT = float(os.getenv("SLIPPAGE_PCT", "0.05"))
 TF = ("1M", "1w", "1d", "12h", "6h", "4h", "1h")
 COLUMNS = ["ts", "open", "high", "low", "close", "volume"]
-STRATEGIES = {"SMC", "TrendPullback", "Breakout"}
-LOG_FIELDS = "ts_utc symbol status strategy action entry stop tp1 tp2 rr score stop_pct regime session 1M 1W 1D 12H 6H 4H 1H smc_bull smc_bear funding oi_change_30m fib_near reason raw_score penalty stop_adjusted".split()
-RESULT_FIELDS = "ts_sent ts_entry ts_closed symbol strategy action entry stop tp1 tp2 score result tp1_hit hours_to_result mfe_pct mae_pct gross_r".split()
+STRATEGIES = {"SMC", "TrendPullback", "Breakout", "CycleSync"}
+LOG_FIELDS = "ts_utc symbol status strategy action entry stop tp1 tp2 rr score stop_pct regime session 1M 1W 1D 12H 6H 4H 1H smc_bull smc_bear funding oi_change_30m fib_near reason raw_score penalty stop_adjusted rs_1h rs_4h strong_confirmed".split()
+RESULT_FIELDS = "ts_sent ts_entry ts_closed symbol strategy action entry stop tp1 tp2 score result tp1_hit hours_to_result mfe_pct mae_pct gross_r net_r".split()
 
 
 def utcnow():
@@ -132,18 +137,22 @@ def validate_settings():
         and 0 < ACCOUNT_SIZE < math.inf
         and 0 < RISK_PER_TRADE_PCT <= 100
         and 0 <= MAX_CANDIDATE_CORR <= 1
+        and FEE_PCT_PER_SIDE >= 0
+        and SLIPPAGE_PCT >= 0
         and 0 <= HEARTBEAT_HOUR_UTC < 24
         and QUIET_HOURS_UTC <= set(range(24))
         and 0 < LEVERAGE
         and TIME_STOP_HOURS > 0
         and min(
             COOLDOWN_MIN,
+            COOLDOWN_AFTER_STOP_MIN,
             MAX_SIGNALS_PER_DAY,
             MAX_SIGNALS_PER_RUN,
             NEAR_ALERT_MARGIN,
             NEAR_ALERT_MIN_GAP,
             NEWS_BEFORE_MIN,
             NEWS_AFTER_MIN,
+            STRONG_MAX_PER_RUN,
         )
         >= 0
     ):
@@ -165,6 +174,7 @@ def counts():
             "unfilled",
             "ambiguous",
             "gross_r",
+            "net_r",
         )
     }
 
@@ -184,6 +194,7 @@ def default_state():
         last_heartbeat_date=None,
         last_near_alert={},
         near_misses={},
+        last_stops={},
         consecutive_failures=0,
         last_run_utc=None,
         results_pending=[],
@@ -201,6 +212,11 @@ def load_state():
     state = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(state, dict) or state.get("schema") != 2:
         raise ValueError("Неизвестная версия state.json. Выберите отдельный DATA_DIR.")
+    state.setdefault("last_stops", {})
+    state["stats"].setdefault("net_r", 0)
+    for _bucket in state["stats"].get("by_strategy", {}).values():
+        if isinstance(_bucket, dict):
+            _bucket.setdefault("net_r", 0)
     for key, value in default_state().items():
         if key not in state or (value is not None and type(state[key]) is not type(value)):
             raise ValueError("Некорректный state.json, поле " + key)
@@ -889,6 +905,17 @@ def globals_for_run(ex, t):
         item = get_json("https://api.alternative.me/fng/?limit=1")["data"][0]
         return {"value": int(item["value"]), "classification": item.get("value_classification")}
 
+    try:
+        _bh = fetch(ex, "BTCUSDT", "1h", 5, ms)
+        btc_ret_1h = float(_bh.close.iloc[-1] / _bh.close.iloc[-2] - 1) if len(_bh) >= 2 else None
+    except Exception:
+        btc_ret_1h = None
+    try:
+        _bf = fetch(ex, "BTCUSDT", "4h", 5, ms)
+        btc_ret_4h = float(_bf.close.iloc[-1] / _bf.close.iloc[-2] - 1) if len(_bf) >= 2 else None
+    except Exception:
+        btc_ret_4h = None
+
     return {
         "btc_regime": optional("BTC", btc_trend, "neutral"),
         "fear_greed": optional("F&G", sentiment),
@@ -904,6 +931,8 @@ def globals_for_run(ex, t):
             ),
         ),
         "btc_ret": optional("Доходности BTC", lambda: returns(fetch(ex, "BTCUSDT", "15m", 80, ms))),
+        "btc_ret_1h": btc_ret_1h,
+        "btc_ret_4h": btc_ret_4h,
     }
 
 
@@ -957,6 +986,18 @@ def build_context(sym, t, dfs, deriv, shared):
     sess = session_info(t)[0]
     highs, lows = all_swings(a)
     ret = returns(a)
+
+    # RS к BTC по закрытым 1h/4h свечам, в процентных пунктах.
+    try:
+        _p1h = float(h.close.iloc[-1] / h.close.iloc[-2] - 1) if len(h) >= 2 else None
+        _p4h = float(f.close.iloc[-1] / f.close.iloc[-2] - 1) if len(f) >= 2 else None
+    except Exception:
+        _p1h = _p4h = None
+    _b1 = shared.get("btc_ret_1h")
+    _b4 = shared.get("btc_ret_4h")
+    rs_1h = round((_p1h - _b1) * 100, 2) if _p1h is not None and _b1 is not None else None
+    rs_4h = round((_p4h - _b4) * 100, 2) if _p4h is not None and _b4 is not None else None
+
     c = dict(
         symbol=sym,
         price=price,
@@ -992,6 +1033,8 @@ def build_context(sym, t, dfs, deriv, shared):
         oi_change_30m_pct=oi30,
         oi_change_1h_pct=oi60,
         btc_corr_15m=correlation(ret, shared["btc_ret"]),
+        rs_1h=rs_1h,
+        rs_4h=rs_4h,
         btc_regime=shared["btc_regime"],
         fear_greed=shared["fear_greed"],
         btc_dominance=shared["btc_dominance"],
@@ -1009,6 +1052,7 @@ def build_context(sym, t, dfs, deriv, shared):
         inducement=detect_inducement(a, h, price, atr),
         displacement=check_displacement(a, h, atr),
         oi_funding_eval=evaluate_oi_funding(price, h, oi30, oi60, funding, pctl, extreme),
+        cycle_sync=build_cycle_sync(dfs),
         smc_flags=flags,
         smc_15m=a_smc,
         smc_1h=h_smc,
@@ -1020,44 +1064,53 @@ def build_context(sym, t, dfs, deriv, shared):
     return c, ret
 
 
-def ask_model(c):
+def ask_model(c, model_name=None):
+    _m = model_name or LLM_MODEL
     rules = f"""Ты аналитик swing/intraday на горизонте от часа до нескольких дней. Скальпинг исключён.
-Три стратегии. SMC требует sweep + BOS/CHoCH + FVG или OB, флаг smc_bull_ready для buy, smc_bear_ready для sell.
+Четыре стратегии: SMC, TrendPullback, Breakout, CycleSync. SMC требует sweep + BOS/CHoCH + FVG или OB, флаг smc_bull_ready для buy, smc_bear_ready для sell. CycleSync: проверь cycle_sync по ключам 4h_model, 6h_model, 12h_model, 1d_model — поле bull или bear = true (3-свечная модель: 2-я свеча сняла экстремум 1-й и закрылась внутри неё, 3-я подтвердила) и на этом же таймфрейме body_ratio >= 0.6. Для buy нужен bull=true хотя бы на одном из 4h/6h/12h/1d; для sell — bear=true. Учитывай tail_ratio <= 0.2; fake_bos — предупреждение против входа.
 При score < 85 для SMC обязателен displacement по направлению и запрещён unswept inducement по направлению.
 TrendPullback требует тренда 1D/4H, отката к EMA20/50 на 1H или 15m и разворота. Исключи ranging.
 Breakout требует пробоя 1H/15m, объёма 15m > 1.5 и удержания уровня. При score < 90 нужен ретест. Исключи ranging.
-Против 1D или 4H нельзя. При score < 85 исключи сделки против 1M и 1W вместе, пяти таймфреймов, BTC или дивергенции 4H.
+Против 4H нельзя всегда. Против 1D можно только при выравнивании 12H+6H+4H+1H в сторону сделки и score >= 85. При score < 85 исключи сделки против 1M и 1W вместе, пяти таймфреймов, BTC или дивергенции 4H. RS к BTC: rs_4h > 0 = лидер (приоритет buy), rs_4h < 0 = лаггард (снижай score или wait).
 Учитывай экстремальные значения Fear & Greed (80 для buy, 20 для sell), OI и funding.
 Числовые штрафы oi_funding_eval применит программа, не вычитай их повторно.
-Учитывай Volume Profile, EMA, VWAP, уровни сессий, открытие дня и недели, Fib 0.618–0.786. Приоритет 12–16 UTC.
+Учитывай Volume Profile, EMA, VWAP, уровни сессий, открытие дня и недели, Fib 0.618–0.786.
 Стоп за экстремумом, расстояние не меньше min_stop_dist. R:R до TP1 >= {MIN_RR}, TP2 дальше по направлению.
 Score 0–100 целый, это оценка условий. Ниже {MIN_SCORE} или при неопределённости выбирай wait.
-Верни только JSON. action buy/sell/wait. strategy SMC/TrendPullback/Breakout/wait. reason кратко на русском.
+Верни только JSON. action buy/sell/wait. strategy SMC/TrendPullback/Breakout/CycleSync/wait. reason кратко на русском.
 Пример {{"action":"wait","strategy":"wait","entry":0,"stop":0,"tp1":0,"tp2":0,"score":0,"reason":"Нет подтверждения"}}"""
     body = dict(
-        model=LLM_MODEL,
-        temperature=0.1,
-        max_tokens=1200,
-        response_format={"type": "json_object"},
+        model=_m,
+        **({"temperature": 0.1} if _m != "deepseek-reasoner" else {}),
+        max_tokens=8192 if _m == "deepseek-reasoner" else 1200,
+        **({"response_format": {"type": "json_object"}} if _m != "deepseek-reasoner" else {}),
         messages=[
             {"role": "system", "content": rules},
             {"role": "user", "content": json.dumps(c, ensure_ascii=False, allow_nan=False)},
         ],
     )
-    if urlsplit(LLM_URL).hostname == "api.deepseek.com":
+    if _m != "deepseek-reasoner" and urlsplit(LLM_URL).hostname == "api.deepseek.com":
         body["thinking"] = {"type": "disabled"}
     response = requests.post(
         LLM_URL,
         headers={"Authorization": "Bearer " + API_KEY},
         json=body,
-        timeout=60,
+        timeout=180 if _m == "deepseek-reasoner" else 60,
         allow_redirects=False,
     )
     response.raise_for_status()
     choice = response.json()["choices"][0]
     if choice.get("finish_reason") not in {None, "stop"}:
         raise ValueError("Незавершённый ответ модели")
-    return json.loads(choice["message"]["content"])
+    content = choice["message"]["content"]
+    try:
+        return json.loads(content)
+    except Exception:
+        _a = content.find("{")
+        _b = content.rfind("}")
+        if _a != -1 and _b > _a:
+            return json.loads(content[_a:_b + 1])
+        raise
 
 
 def calc_position(entry, stop, account_size, risk_pct, leverage):
@@ -1066,6 +1119,73 @@ def calc_position(entry, stop, account_size, risk_pct, leverage):
         raise ValueError("Некорректный риск")
     qty = min(account_size * risk_pct / 100 / dist, account_size * leverage / entry)
     return dict(qty=qty, notional=qty * entry, margin=qty * entry / leverage, risk_usd=dist * qty)
+
+
+def three_candle_model(df):
+    if len(df) < 3:
+        return {"bull": False, "bear": False}
+    c1, c2, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
+    c1_h, c1_l = float(c1["high"]), float(c1["low"])
+    c2_h, c2_l, c2_c = float(c2["high"]), float(c2["low"]), float(c2["close"])
+    c3_h, c3_l, c3_c = float(c3["high"]), float(c3["low"]), float(c3["close"])
+    c3_o = float(c3["open"])
+    out = {"bull": False, "bear": False}
+    if c2_l < c1_l and c1_l <= c2_c <= c1_h and c3_l >= c2_l and c3_c > c3_o and c3_c > c2_c:
+        out["bull"] = True
+    if c2_h > c1_h and c1_l <= c2_c <= c1_h and c3_h <= c2_h and c3_c < c3_o and c3_c < c2_c:
+        out["bear"] = True
+    return out
+
+
+def candle_metrics(df):
+    if len(df) < 1:
+        return {}
+    last = df.iloc[-1]
+    hi, lo = float(last["high"]), float(last["low"])
+    op, cl = float(last["open"]), float(last["close"])
+    rng = hi - lo
+    if rng <= 0:
+        return {"body_ratio": 0.0, "upper_tail_ratio": 1.0, "lower_tail_ratio": 1.0, "is_bull": cl > op}
+    body = abs(cl - op)
+    return {
+        "body_ratio": round(body / rng, 3),
+        "upper_tail_ratio": round((hi - max(op, cl)) / rng, 3),
+        "lower_tail_ratio": round((min(op, cl) - lo) / rng, 3),
+        "is_bull": cl > op,
+    }
+
+
+def detect_fake_bos(df):
+    if len(df) < 3:
+        return {"upside": False, "downside": False}
+    out = {"upside": False, "downside": False}
+    try:
+        highs, lows = all_swings(df.iloc[:-1], 3, 2)
+        last = df.iloc[-1]
+        hi, lo, cl = float(last["high"]), float(last["low"]), float(last["close"])
+        if highs:
+            ph = float(highs[-1][1])
+            if hi > ph and cl < ph:
+                out["upside"] = True
+        if lows:
+            pl = float(lows[-1][1])
+            if lo < pl and cl > pl:
+                out["downside"] = True
+    except Exception:
+        return {"upside": False, "downside": False}
+    return out
+
+
+def build_cycle_sync(dfs):
+    res = {}
+    for tf in ("4h", "6h", "12h", "1d"):
+        df = dfs.get(tf)
+        if df is None or len(df) < 3:
+            continue
+        res[tf + "_model"] = three_candle_model(df)
+        res[tf + "_candle"] = candle_metrics(df)
+        res[tf + "_fake_bos"] = detect_fake_bos(df)
+    return res
 
 
 def evaluate(c, signal):
@@ -1095,6 +1215,9 @@ def evaluate(c, signal):
         funding=c["funding_rate"],
         oi_change_30m=c["oi_change_30m_pct"],
         fib_near=c["fib_near"],
+        rs_1h=c.get("rs_1h"),
+        rs_4h=c.get("rs_4h"),
+        strong_confirmed=False,
         reason=" ".join(str(signal.get("reason", "")).split())[:300],
     )
     row.update({tf.upper(): c["bias_" + tf] for tf in TF})
@@ -1138,9 +1261,39 @@ def evaluate(c, signal):
         return result("BLOCKED_STOP_TOO_TIGHT")
     if rr + 1e-12 < MIN_RR:
         return result("BLOCKED_RR_LOW")
-    for tf in ("1d", "4h"):
-        if c["bias_" + tf] == opp + "ish":
-            return result("BLOCKED_" + tf.upper())
+
+    if c["bias_4h"] == opp + "ish":
+        return result("BLOCKED_4H")
+    if c["bias_1d"] == opp + "ish":
+        _strong_align = (
+            c["bias_12h"] == side + "ish"
+            and c["bias_6h"] == side + "ish"
+            and c["bias_4h"] == side + "ish"
+            and c["bias_1h"] == side + "ish"
+        )
+        if not (_strong_align and score >= 85):
+            return result("BLOCKED_1D")
+
+    _rs4 = c.get("rs_4h")
+    if _rs4 is not None:
+        if d == 1 and _rs4 < -0.5:
+            return result("BLOCKED_RS_BTC")
+        if d == -1 and _rs4 > 0.5:
+            return result("BLOCKED_RS_BTC")
+
+    if strategy == "CycleSync":
+        cy = c.get("cycle_sync", {})
+        tfs = ("4h", "6h", "12h", "1d")
+        ok_combo = any(
+            cy.get(tf + "_model", {}).get(side)
+            and cy.get(tf + "_candle", {}).get("body_ratio", 0) >= 0.6
+            for tf in tfs
+        )
+        if not ok_combo:
+            ok_model = any(cy.get(tf + "_model", {}).get(side) for tf in tfs)
+            return result(
+                "BLOCKED_CYCLESYNC_WEAK_BODY" if ok_model else "BLOCKED_CYCLESYNC_NO_MODEL"
+            )
     if strategy == "SMC" and not flags["smc_" + side + "_ready"]:
         return result("BLOCKED_SMC_MISSING_" + side.upper())
     if strategy == "Breakout":
@@ -1150,8 +1303,12 @@ def evaluate(c, signal):
             return result("BLOCKED_BREAKOUT_STRUCTURE_VOLUME")
         if not c["breakout_retest"][side] and score < 90:
             return result("BLOCKED_BREAKOUT_NO_RETEST")
-    if strategy == "TrendPullback" and c["regime"] == "ranging":
-        return result("BLOCKED_PULLBACK_RANGING")
+    if strategy == "TrendPullback":
+        if c["regime"] == "ranging":
+            return result("BLOCKED_PULLBACK_RANGING")
+        if c["bias_4h"] != side + "ish" and c["bias_1d"] != side + "ish":
+            return result("BLOCKED_PULLBACK_NO_TREND")
+
     if score < 85:
         if c["bias_1M"] == c["bias_1w"] == opp + "ish":
             return result("BLOCKED_MACRO_1M_1W")
@@ -1169,8 +1326,17 @@ def evaluate(c, signal):
                 return result("BLOCKED_IDM_" + side.upper() + "_UNSWEPT")
             if not c["displacement"][side]:
                 return result("BLOCKED_NO_" + side.upper() + "_DISPLACEMENT")
-        if oi.get("block_" + action):
-            return result(oi["block_" + action])
+        oi_block = oi.get("block_" + action)
+        if oi_block:
+            _sq_ok = (
+                oi_block in ("BLOCKED_OI_SHORT_COVERING", "BLOCKED_OI_LONG_LIQUIDATION")
+                and c.get("displacement", {}).get(side, False)
+                and _rs4 is not None
+                and ((action == "buy" and _rs4 > 0) or (action == "sell" and _rs4 < 0))
+                and (c["bias_4h"] == side + "ish" or c["bias_6h"] == side + "ish")
+            )
+            if not _sq_ok:
+                return result(oi_block)
         if c["funding_extreme"] and d * (c["funding_rate"] or 0) > 0:
             return result("BLOCKED_FUNDING_EXTREME")
     return result("CANDIDATE")
@@ -1206,6 +1372,8 @@ def advance(s, bars):
         s["mae_pct"] = max(s["mae_pct"], adv / entry * 100)
 
     def close(code, gross):
+        _stop_pct = abs(s["entry"] - s["stop"]) / s["entry"] * 100 if s["entry"] else 0.0
+        _costs_r = 2 * (FEE_PCT_PER_SIDE + SLIPPAGE_PCT) / _stop_pct if _stop_pct > 0 else 0.0
         return dict(
             symbol=s["symbol"],
             ts_sent=iso(s["ts_sent"]),
@@ -1214,6 +1382,7 @@ def advance(s, bars):
             result=code,
             hours_to_result=round((s["next_ts"] - s["ts_sent"]) / 3600, 4),
             gross_r=None if gross is None else round(gross, 6),
+            net_r=None if gross is None else round(gross - _costs_r, 6),
             mfe_pct=round(s["mfe_pct"], 6),
             mae_pct=round(s["mae_pct"], 6),
             **{
@@ -1288,6 +1457,7 @@ def book_result(state, row):
         bucket["closed_total"] += 1
         r = row["gross_r"]
         bucket["gross_r"] = round(bucket["gross_r"] + r, 6)
+        bucket["net_r"] = round(bucket.get("net_r", 0) + row.get("net_r", 0), 6)
         bucket["wins" if r > 0 else "losses" if r < 0 else "flat"] += 1
         if result == "TIMEOUT":
             bucket["timeouts"] += 1
@@ -1295,6 +1465,12 @@ def book_result(state, row):
             bucket["tp2_hits"] += 1
     state["results_pending"].append(row)
     del state["open_signals"][row["symbol"]]
+    if result == "STOP":
+        try:
+            ts = int(datetime.fromisoformat(row["ts_closed"]).timestamp())
+        except Exception:
+            ts = int(time.time())
+        state.setdefault("last_stops", {})[row["symbol"]] = ts
 
 
 def update_open_signals(ex, state, t):
@@ -1350,6 +1526,9 @@ def update_open_signals(ex, state, t):
         if result:
             value = result["gross_r"]
             outcome = f"{value:+.3f}R до издержек" if value is not None else "в винрейт не входит"
+            net = result.get("net_r")
+            if net is not None:
+                outcome += f" · {net:+.3f}R net"
             messages.append(
                 f"{result['result']} · {outcome} · {result['hours_to_result']:.2f} ч от сигнала"
             )
@@ -1407,10 +1586,10 @@ def stats_text(state):
         f"Закрыто однозначно {st['closed_total']}, из них по времени {st['timeouts']}",
         f"Плюс {st['wins']} / минус {st['losses']} / ноль {st['flat']}. Винрейт {wr}",
         f"Без входа {st['unfilled']}, неясный порядок {st['ambiguous']}",
-        f"TP1 в завершённых {st['tp1_hits']}, TP2 {st['tp2_hits']}, сумма {st['gross_r']:+.2f}R",
+        f"TP1 в завершённых {st['tp1_hits']}, TP2 {st['tp2_hits']}, сумма {st['gross_r']:+.2f}R gross / {st.get('net_r', 0.0):+.2f}R net",
     ]
     for k, v in st["by_strategy"].items():
-        lines.append(f"{k} · W {v['wins']} / L {v['losses']} / {v['gross_r']:+.2f}R")
+        lines.append(f"{k} · W {v['wins']} / L {v['losses']} / {v['gross_r']:+.2f}R gross / {v.get('net_r', 0.0):+.2f}R net")
     return "\n".join(lines)
 
 
@@ -1423,6 +1602,22 @@ def daily_summary_text(state, t):
         + "\nБлизко к порогу за сутки · "
         + (", ".join(f"{s} {info['score']}" for s, info in near[:3]) or "нет")
     )
+
+
+def blocks_text():
+    path = DATA / "signals_log.csv"
+    if not path.exists():
+        return "Журнал ещё пуст."
+    try:
+        with path.open(encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f))[-500:]
+    except Exception:
+        return "Не удалось прочитать журнал."
+    from collections import Counter
+    top = Counter((r.get("status") or "?").strip() for r in rows).most_common(15)
+    lines = ["Статусы последних 500 строк signals_log.csv:"]
+    lines.extend(f"{status}: {cnt}" for status, cnt in top)
+    return "\n".join(lines)
 
 
 def poll_telegram(state):
@@ -1464,8 +1659,10 @@ def poll_telegram(state):
             send_tg(status_text(state))
         elif cmd == "/stats":
             send_tg(stats_text(state))
+        elif cmd == "/blocks":
+            send_tg(blocks_text())
         elif cmd == "/start":
-            send_tg("SMC · анализ сигналов без ордеров. /status /stats /pause /resume")
+            send_tg("SMC · анализ сигналов без ордеров. /status /stats /blocks /pause /resume")
     save_state(state)
     return len(updates) < 100
 
@@ -1497,6 +1694,19 @@ def messages(row, c):
         + " / ".join(
             k + " " + str(flags[side + "_" + k]) for k in ("sweep", "bos_choch", "fvg_near", "ob_near")
         ),
+        "CycleSync · "
+        + " · ".join(
+            tf
+            + " "
+            + (
+                "B"
+                if c.get("cycle_sync", {}).get(tf + "_model", {}).get("bull")
+                else "S"
+                if c.get("cycle_sync", {}).get(tf + "_model", {}).get("bear")
+                else "-"
+            )
+            for tf in ("4h", "6h", "12h", "1d")
+        ),
         f"EQH {flags['eqh_swept']} · EQL {flags['eql_swept']} · ретест {c['breakout_retest'][side]}",
         f"IDM unswept {c['inducement'][side + '_unswept']} · импульс {c['displacement'][side]} · сдвиг SL {row['stop_adjusted']}",
         f"ATR {fmt(c['atr_15m'])} · мин. стоп {fmt(c['min_stop_dist'])} · {c['volatility_state']}",
@@ -1506,9 +1716,11 @@ def messages(row, c):
         f"Сессии UTC {c['session_hl']}",
         f"Funding {fmt(c['funding_rate'])} · процентиль {fmt(c['funding_percentile'])} · экстремум {c['funding_extreme']}",
         f"Изменение OI (%) 30м {fmt(c['oi_change_30m_pct'])} / 1ч {fmt(c['oi_change_1h_pct'])}",
+        f"RS к BTC (п.п.) 1ч {fmt(c.get('rs_1h'))} / 4ч {fmt(c.get('rs_4h'))}",
         f"BTC {c['btc_regime']} · F&G {c['fear_greed'] or '—'} · доминация {fmt(c['btc_dominance'])} · корр. {fmt(c['btc_corr_15m'])}",
         f"Открытие дня {fmt(c['daily_open'])} / недели {fmt(c['weekly_open'])} · Fib {c['fib_near']}",
         f"Оценка {row['raw_score']} − {row['penalty']} = {row['score']} · {c['oi_funding_eval']['summary']}",
+        f"Подтверждена сильной моделью: {row.get('strong_confirmed', False)}",
         "Комментарий модели · " + row["reason"],
     ]
     return short, "\n".join(extra)
@@ -1519,6 +1731,9 @@ def eligibility(state, sym, t):
         return "BLOCKED_OPEN_POSITION"
     if t.timestamp() - state["last_signals"].get(sym, 0) < COOLDOWN_MIN * 60:
         return "BLOCKED_COOLDOWN"
+    _ls = state.get("last_stops", {}).get(sym, 0)
+    if _ls and t.timestamp() - _ls < COOLDOWN_AFTER_STOP_MIN * 60:
+        return "BLOCKED_POST_STOP"
     if state["daily_counts"].get(t.date().isoformat(), 0) >= MAX_SIGNALS_PER_DAY:
         return "BLOCKED_DAILY_LIMIT"
     return None
@@ -1583,6 +1798,7 @@ def scan(ex, state, t):
     near_sent = False
     candidates = []
     attempted = errors = 0
+    strong_tried = 0
     for sym in SYMBOLS:
         code = eligibility(state, sym, t)
         if code:
@@ -1604,6 +1820,19 @@ def scan(ex, state, t):
             print(sym, detail)
             continue
         if row["status"] == "CANDIDATE":
+            if LLM_MODEL_STRONG and LLM_MODEL_STRONG != LLM_MODEL and strong_tried < STRONG_MAX_PER_RUN:
+                try:
+                    strong_tried += 1
+                    _sig2 = ask_model(c, LLM_MODEL_STRONG)
+                    _row2 = evaluate(c, _sig2)
+                    print(sym, "STRONG", _row2.get("status"))
+                    if _row2["status"] != "CANDIDATE":
+                        log(_row2, "STRONG_" + _row2["status"])
+                        continue
+                    row = _row2
+                    row["strong_confirmed"] = True
+                except Exception as _exc:
+                    print(sym, "STRONG error", type(_exc).__name__)
             candidates.append((row, c, ret))
             continue
         log(row, row["status"])
@@ -1642,6 +1871,9 @@ def run_once():
         state["daily_counts"] = {k: v for k, v in state["daily_counts"].items() if k >= since}
         state["near_misses"] = {
             k: v for k, v in state["near_misses"].items() if t.timestamp() - v["ts"] < 86400
+        }
+        state["last_stops"] = {
+            k: v for k, v in state.get("last_stops", {}).items() if t.timestamp() - v < 7 * 86400
         }
         analyze = poll_ok and not state["paused"] and not blocked_time(t)
         failed = not poll_ok
