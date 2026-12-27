@@ -29,7 +29,14 @@ API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_URL = os.getenv("LLM_URL", "https://api.deepseek.com/chat/completions").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-chat").strip()
 LLM_MODEL_STRONG = os.getenv("LLM_MODEL_STRONG", "deepseek-reasoner").strip()
+if not LLM_MODEL_STRONG:
+    LLM_MODEL_STRONG = LLM_MODEL
 STRONG_MAX_PER_RUN = int(os.getenv("STRONG_MAX_PER_RUN", "3"))
+LLM_RETRY_ATTEMPTS = max(1, int(os.getenv("LLM_RETRY_ATTEMPTS", "3")))
+LLM_TIMEOUT_S = int(os.getenv("LLM_TIMEOUT_S", "60"))
+STRONG_TIMEOUT_S = int(os.getenv("STRONG_TIMEOUT_S", "180"))
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "1200"))
+STRONG_MAX_TOKENS = int(os.getenv("STRONG_MAX_TOKENS", "8192"))
 DEFAULT_SYMBOLS = "MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,ZECUSDT"
 
 
@@ -70,11 +77,19 @@ SLIPPAGE_PCT = float(os.getenv("SLIPPAGE_PCT", "0.05"))
 CYCLE_MIN_SWEEP_ATR = float(os.getenv("CYCLE_MIN_SWEEP_ATR", "0.25"))
 CYCLE_MIN_SWEEP_VOL = float(os.getenv("CYCLE_MIN_SWEEP_VOL", "0.8"))
 CYCLE_FAKE_BOS_PENALTY = int(os.getenv("CYCLE_FAKE_BOS_PENALTY", "5"))
+RS_BLOCK_THRESHOLD = float(os.getenv("RS_BLOCK_THRESHOLD", "0.5"))
 TF = ("1M", "1w", "1d", "12h", "6h", "4h", "1h")
 COLUMNS = ["ts", "open", "high", "low", "close", "volume"]
 STRATEGIES = {"SMC", "TrendPullback", "Breakout", "CycleSync"}
-LOG_FIELDS = "ts_utc symbol status strategy action entry stop tp1 tp2 rr score stop_pct regime session 1M 1W 1D 12H 6H 4H 1H smc_bull smc_bear funding oi_change_30m fib_near reason raw_score penalty stop_adjusted rs_1h rs_4h strong_confirmed".split()
-RESULT_FIELDS = "ts_sent ts_entry ts_closed symbol strategy action entry stop tp1 tp2 score result tp1_hit hours_to_result mfe_pct mae_pct gross_r net_r".split()
+LOG_FIELDS = (
+    "ts_utc symbol status strategy action entry stop tp1 tp2 rr score stop_pct regime session "
+    "1M 1W 1D 12H 6H 4H 1H smc_bull smc_bear funding oi_change_30m fib_near reason "
+    "raw_score penalty stop_adjusted rs_1h rs_4h strong_confirmed weak_raw_score weak_score"
+).split()
+RESULT_FIELDS = (
+    "ts_sent ts_entry ts_closed symbol strategy action entry stop tp1 tp2 score result "
+    "tp1_hit hours_to_result mfe_pct mae_pct gross_r net_r"
+).split()
 
 
 def utcnow():
@@ -145,10 +160,15 @@ def validate_settings():
         and CYCLE_MIN_SWEEP_ATR >= 0
         and CYCLE_MIN_SWEEP_VOL >= 0
         and CYCLE_FAKE_BOS_PENALTY >= 0
+        and RS_BLOCK_THRESHOLD >= 0
         and 0 <= HEARTBEAT_HOUR_UTC < 24
         and QUIET_HOURS_UTC <= set(range(24))
         and 0 < LEVERAGE
         and TIME_STOP_HOURS > 0
+        and LLM_MAX_TOKENS > 0
+        and STRONG_MAX_TOKENS > 0
+        and LLM_TIMEOUT_S > 0
+        and STRONG_TIMEOUT_S > 0
         and min(
             COOLDOWN_MIN,
             COOLDOWN_AFTER_STOP_MIN,
@@ -202,6 +222,7 @@ def default_state():
         near_misses={},
         last_stops={},
         consecutive_failures=0,
+        last_failure_alert_at=0,
         last_run_utc=None,
         results_pending=[],
     )
@@ -218,7 +239,8 @@ def load_state():
     state = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(state, dict) or state.get("schema") != 2:
         raise ValueError("Неизвестная версия state.json. Выберите отдельный DATA_DIR.")
-    state.setdefault("last_stops", {})
+    if not isinstance(state.get("last_stops"), dict):
+        state["last_stops"] = {}
     state["stats"].setdefault("net_r", 0)
     for _bucket in state["stats"].get("by_strategy", {}).values():
         if isinstance(_bucket, dict):
@@ -315,10 +337,15 @@ def retry(fn, *args, **kwargs):
     for i in range(3):
         try:
             return fn(*args, **kwargs)
-        except ccxt.NetworkError:
+        except (ccxt.NetworkError, ccxt.RateLimitExceeded) as exc:
             if i == 2:
                 raise
-            time.sleep(2**i)
+            delay = 2 ** i
+            headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+            ra = headers.get("Retry-After")
+            if ra and str(ra).isdigit():
+                delay = min(int(ra), 30)
+            time.sleep(delay)
 
 
 def exchange():
@@ -395,7 +422,8 @@ def frames(ex, sym, at):
     h = fetch(ex, sym, "1h", 740, ms)
     four = fetch(ex, sym, "4h", 150, ms)
     days = fetch(ex, sym, "1d", 1000, ms)
-    for table, unit, minimum in ((d15, 900, 96), (h, 3600, 60), (four, 14400, 20), (days, 86400, 1)):
+    # 1d: ≥20 баров — get_bias требует ≥8, но свинг-структура на 1D должна быть осмысленной
+    for table, unit, minimum in ((d15, 900, 96), (h, 3600, 60), (four, 14400, 20), (days, 86400, 20)):
         step = unit * 1000
         if (
             len(table) < minimum
@@ -571,6 +599,8 @@ def session_hl(df, now):
 
 
 def detect_sweep(df):
+    if len(df) < 8:
+        return {"bull": None, "bear": None}
     highs, lows = all_swings(df, 3, 2)
     out = {"bull": None, "bear": None}
     for side, pts, field, d in (("bull", lows, "low", 1), ("bear", highs, "high", -1)):
@@ -725,14 +755,14 @@ def smc_flags(parts, price, atr):
     return flags
 
 
-# Правила anti_liq встроены напрямую.
 def detect_inducement(df15, df1h, price, atr_val):
     out = {}
-    for side, field, d, num in (("bull", "low", 1, 1), ("bear", "high", -1, 0)):
+    for side, field, d in (("bull", "low", 1), ("bear", "high", -1)):
         candidates = []
         for df, limit in ((df15, 4), (df1h, 3)):
             sub = df.tail(40)
-            pts = all_swings(sub, 3, 2)[num]
+            highs, lows = all_swings(sub, 3, 2)
+            pts = lows if side == "bull" else highs
             for i, level in pts[-limit:]:
                 if 0.5 * atr_val <= d * (price - level) <= 3.5 * atr_val:
                     duration = 900000 if df is df15 else 3600000
@@ -757,6 +787,8 @@ def detect_inducement(df15, df1h, price, atr_val):
 def check_displacement(df15, df1h, atr15):
     """Импульс на 15m и/или 1h. При противоречии ТФ — ни одна сторона не подтверждена."""
     out = {"bull": False, "bear": False, "body_atr": 0.0, "vol_ratio": 0.0, "source": None}
+    if len(df15) < 3 or len(df1h) < 15:
+        return out
     d15 = None
     for i in (-1, -2, -3):
         row = df15.iloc[i]
@@ -951,6 +983,145 @@ def globals_for_run(ex, t):
     }
 
 
+# Циклы и LTF
+def three_candle_model(df):
+    if len(df) < 3:
+        return {"bull": False, "bear": False}
+    c1, c2, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
+    c1_h, c1_l, c1_c = float(c1["high"]), float(c1["low"]), float(c1["close"])
+    c2_h, c2_l, c2_c = float(c2["high"]), float(c2["low"]), float(c2["close"])
+    c3_h, c3_l, c3_c = float(c3["high"]), float(c3["low"]), float(c3["close"])
+    c3_o = float(c3["open"])
+    out = {"bull": False, "bear": False}
+    # Bull: c2 сняла low c1 и закрылась внутри c1; c3 — бычья, выше c2.close и выше c1.close
+    if (
+        c2_l < c1_l
+        and c1_l <= c2_c <= c1_h
+        and c3_l >= c2_l
+        and c3_c > c3_o
+        and c3_c > c2_c
+        and c3_c > c1_c
+    ):
+        out["bull"] = True
+    # Bear: зеркально
+    if (
+        c2_h > c1_h
+        and c1_l <= c2_c <= c1_h
+        and c3_h <= c2_h
+        and c3_c < c3_o
+        and c3_c < c2_c
+        and c3_c < c1_c
+    ):
+        out["bear"] = True
+    return out
+
+
+def candle_metrics(df):
+    if len(df) < 1:
+        return {}
+    last = df.iloc[-1]
+    hi, lo = float(last["high"]), float(last["low"])
+    op, cl = float(last["open"]), float(last["close"])
+    rng = hi - lo
+    if rng <= 0:
+        return {"body_ratio": 0.0, "upper_tail_ratio": 1.0, "lower_tail_ratio": 1.0, "is_bull": cl > op}
+    body = abs(cl - op)
+    return {
+        "body_ratio": round(body / rng, 3),
+        "upper_tail_ratio": round((hi - max(op, cl)) / rng, 3),
+        "lower_tail_ratio": round((min(op, cl) - lo) / rng, 3),
+        "is_bull": cl > op,
+    }
+
+
+def detect_fake_bos(df):
+    if len(df) < 8:
+        return {"upside": False, "downside": False}
+    out = {"upside": False, "downside": False}
+    try:
+        highs, lows = all_swings(df.iloc[:-1], 3, 2)
+        last = df.iloc[-1]
+        hi, lo, cl = float(last["high"]), float(last["low"]), float(last["close"])
+        if highs:
+            ph = float(highs[-1][1])
+            if hi > ph and cl < ph:
+                out["upside"] = True
+        if lows:
+            pl = float(lows[-1][1])
+            if lo < pl and cl > pl:
+                out["downside"] = True
+    except Exception:
+        return {"upside": False, "downside": False}
+    return out
+
+
+def cycle_levels(df):
+    if len(df) < 22:
+        return {}
+    try:
+        c1, c2, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
+        atr_val = float(atr_series(df).iloc[-1])
+        v_avg = float(df["volume"].iloc[-22:-2].mean())
+        return {
+            "c1": {"low": float(c1["low"]), "high": float(c1["high"]), "close": float(c1["close"])},
+            "c2": {"low": float(c2["low"]), "high": float(c2["high"]), "close": float(c2["close"])},
+            "c3": {"low": float(c3["low"]), "high": float(c3["high"]), "close": float(c3["close"])},
+            "mid_c2": round((float(c2["high"]) + float(c2["low"])) / 2, 8),
+            "mid_c3": round((float(c3["high"]) + float(c3["low"])) / 2, 8),
+            "range_c3": round(float(c3["high"]) - float(c3["low"]), 8),
+            "atr": round(atr_val, 8),
+            "bull_sweep_depth_atr": round((float(c1["low"]) - float(c2["low"])) / atr_val, 2) if atr_val > 0 else None,
+            "bear_sweep_depth_atr": round((float(c2["high"]) - float(c1["high"])) / atr_val, 2) if atr_val > 0 else None,
+            "vol_ratio_c2": round(float(c2["volume"]) / v_avg, 2) if v_avg > 0 else None,
+            "vol_ratio_c3": round(float(c3["volume"]) / v_avg, 2) if v_avg > 0 else None,
+        }
+    except Exception:
+        return {}
+
+
+def build_cycle_sync(dfs):
+    res = {}
+    for tf in ("4h", "6h", "12h", "1d"):
+        df = dfs.get(tf)
+        if df is None or len(df) < 3:
+            continue
+        res[tf + "_model"] = three_candle_model(df)
+        res[tf + "_candle"] = candle_metrics(df)
+        res[tf + "_fake_bos"] = detect_fake_bos(df)
+        res[tf + "_levels"] = cycle_levels(df)
+    return res
+
+
+def ltf_confirm(df15, df1h):
+    """Подтверждение направления на младших ТФ (15m/1h)."""
+    empty = {"body_dir": False, "micro_bos": False, "vol_ok": False, "ema_ok": False, "score": 0}
+    out = {"bull": dict(empty), "bear": dict(empty)}
+    if len(df15) < 21 or len(df1h) < 20:
+        return out
+    for side, d in (("bull", 1), ("bear", -1)):
+        try:
+            c1, c2 = df15.iloc[-1], df15.iloc[-2]
+            close = float(c1["close"])
+            op = float(c1["open"])
+            body_dir = d * (close - op) > 0
+            micro_bos = d * (close - (float(c2["high"]) if d == 1 else float(c2["low"]))) > 0
+            avg20 = float(df15["volume"].iloc[-21:-1].mean())
+            vol_ok = avg20 > 0 and float(c1["volume"]) / avg20 >= 1.2
+            e20h = float(df1h["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+            ema_ok = d * (close - e20h) > 0
+            flags = {
+                "body_dir": bool(body_dir),
+                "micro_bos": bool(micro_bos),
+                "vol_ok": bool(vol_ok),
+                "ema_ok": bool(ema_ok),
+            }
+            flags["score"] = sum(int(v) for v in flags.values())
+            out[side] = flags
+        except Exception as exc:
+            print(f"ltf_confirm {side} недоступно ({type(exc).__name__})")
+    return out
+
+
 def build_context(sym, t, dfs, deriv, shared):
     a, h, f = dfs["15m"], dfs["1h"], dfs["4h"]
     bias = {}
@@ -1044,7 +1215,8 @@ def build_context(sym, t, dfs, deriv, shared):
         funding_rate=funding,
         funding_percentile=pctl,
         funding_extreme=extreme,
-        open_interest=oi,
+        # holdVol — в контрактах MEXC, не в базовом активе. Относительные изменения безопасны.
+        open_interest_contracts=oi,
         oi_change_30m_pct=oi30,
         oi_change_1h_pct=oi60,
         btc_corr_15m=correlation(ret, shared["btc_ret"]),
@@ -1079,6 +1251,9 @@ def build_context(sym, t, dfs, deriv, shared):
 
 def ask_model(c, model_name=None):
     _m = model_name or LLM_MODEL
+    _is_reasoner = "reasoner" in _m.lower()
+    _timeout = STRONG_TIMEOUT_S if _is_reasoner else LLM_TIMEOUT_S
+    _max_tokens = STRONG_MAX_TOKENS if _is_reasoner else LLM_MAX_TOKENS
     rules = f"""Ты аналитик swing/intraday на горизонте от часа до нескольких дней. Скальпинг исключён.
 Четыре стратегии: SMC, TrendPullback, Breakout, CycleSync. SMC требует sweep + BOS/CHoCH + FVG или OB, флаг smc_bull_ready для buy, smc_bear_ready для sell. CycleSync: триггер — трёхсвечная модель (2-я свеча сняла экстремум 1-й и закрылась внутри неё, 3-я подтвердила) и body_ratio >= 0.6 на 4h или 6h. Нужна синхронизация со старшим ТФ: bias_12h или bias_1d в сторону сделки либо 12h_model/1d_model. Уровни бери из cycle_sync.4h_levels или 6h_levels: entry около mid_c3 или c3.close, stop за c2.low/high ± 0.2·atr, tp1 >= entry + 2·dist. Глубина свипа >= 0.25·atr, объём c2 >= 0.8 среднего. Учитывай ltf_confirm 15m: body_dir, micro_bos, vol_ok, ema_ok. tail_ratio <= 0.2; fake_bos на триггерном ТФ снижает score на 5 (учитывается программой).
 При score < 85 для SMC обязателен displacement по направлению и запрещён unswept inducement по направлению.
@@ -1094,27 +1269,50 @@ Score 0–100 целый, это оценка условий. Ниже {MIN_SCOR
 Пример {{"action":"wait","strategy":"wait","entry":0,"stop":0,"tp1":0,"tp2":0,"score":0,"reason":"Нет подтверждения"}}"""
     body = dict(
         model=_m,
-        **({"temperature": 0.1} if _m != "deepseek-reasoner" else {}),
-        max_tokens=8192 if _m == "deepseek-reasoner" else 1200,
-        **({"response_format": {"type": "json_object"}} if _m != "deepseek-reasoner" else {}),
+        max_tokens=_max_tokens,
         messages=[
             {"role": "system", "content": rules},
             {"role": "user", "content": json.dumps(c, ensure_ascii=False, allow_nan=False)},
         ],
     )
-    if _m != "deepseek-reasoner" and urlsplit(LLM_URL).hostname == "api.deepseek.com":
-        body["thinking"] = {"type": "disabled"}
-    response = requests.post(
-        LLM_URL,
-        headers={"Authorization": "Bearer " + API_KEY},
-        json=body,
-        timeout=180 if _m == "deepseek-reasoner" else 60,
-        allow_redirects=False,
-    )
-    response.raise_for_status()
+    if not _is_reasoner:
+        body["temperature"] = 0.1
+        body["response_format"] = {"type": "json_object"}
+        if urlsplit(LLM_URL).hostname == "api.deepseek.com":
+            body["thinking"] = {"type": "disabled"}
+
+    last_exc = None
+    response = None
+    for attempt in range(LLM_RETRY_ATTEMPTS):
+        try:
+            response = requests.post(
+                LLM_URL,
+                headers={"Authorization": "Bearer " + API_KEY},
+                json=body,
+                timeout=_timeout,
+                allow_redirects=False,
+            )
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < LLM_RETRY_ATTEMPTS - 1:
+                delay = 2 ** attempt
+                ra = response.headers.get("Retry-After")
+                if ra and str(ra).isdigit():
+                    delay = min(int(ra), 15)
+                time.sleep(delay)
+                continue
+            response.raise_for_status()
+            break
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt < LLM_RETRY_ATTEMPTS - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise
+    else:
+        raise last_exc or RuntimeError("LLM недоступно после ретраев")
     choice = response.json()["choices"][0]
-    if choice.get("finish_reason") not in {None, "stop"}:
-        raise ValueError("Незавершённый ответ модели")
+    finish = choice.get("finish_reason")
+    if finish not in {None, "stop"}:
+        raise ValueError(f"Незавершённый ответ модели ({finish})")
     content = choice["message"]["content"]
     try:
         return json.loads(content)
@@ -1132,127 +1330,6 @@ def calc_position(entry, stop, account_size, risk_pct, leverage):
         raise ValueError("Некорректный риск")
     qty = min(account_size * risk_pct / 100 / dist, account_size * leverage / entry)
     return dict(qty=qty, notional=qty * entry, margin=qty * entry / leverage, risk_usd=dist * qty)
-
-
-def three_candle_model(df):
-    if len(df) < 3:
-        return {"bull": False, "bear": False}
-    c1, c2, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
-    c1_h, c1_l = float(c1["high"]), float(c1["low"])
-    c2_h, c2_l, c2_c = float(c2["high"]), float(c2["low"]), float(c2["close"])
-    c3_h, c3_l, c3_c = float(c3["high"]), float(c3["low"]), float(c3["close"])
-    c3_o = float(c3["open"])
-    out = {"bull": False, "bear": False}
-    if c2_l < c1_l and c1_l <= c2_c <= c1_h and c3_l >= c2_l and c3_c > c3_o and c3_c > c2_c:
-        out["bull"] = True
-    if c2_h > c1_h and c1_l <= c2_c <= c1_h and c3_h <= c2_h and c3_c < c3_o and c3_c < c2_c:
-        out["bear"] = True
-    return out
-
-
-def candle_metrics(df):
-    if len(df) < 1:
-        return {}
-    last = df.iloc[-1]
-    hi, lo = float(last["high"]), float(last["low"])
-    op, cl = float(last["open"]), float(last["close"])
-    rng = hi - lo
-    if rng <= 0:
-        return {"body_ratio": 0.0, "upper_tail_ratio": 1.0, "lower_tail_ratio": 1.0, "is_bull": cl > op}
-    body = abs(cl - op)
-    return {
-        "body_ratio": round(body / rng, 3),
-        "upper_tail_ratio": round((hi - max(op, cl)) / rng, 3),
-        "lower_tail_ratio": round((min(op, cl) - lo) / rng, 3),
-        "is_bull": cl > op,
-    }
-
-
-def detect_fake_bos(df):
-    if len(df) < 3:
-        return {"upside": False, "downside": False}
-    out = {"upside": False, "downside": False}
-    try:
-        highs, lows = all_swings(df.iloc[:-1], 3, 2)
-        last = df.iloc[-1]
-        hi, lo, cl = float(last["high"]), float(last["low"]), float(last["close"])
-        if highs:
-            ph = float(highs[-1][1])
-            if hi > ph and cl < ph:
-                out["upside"] = True
-        if lows:
-            pl = float(lows[-1][1])
-            if lo < pl and cl > pl:
-                out["downside"] = True
-    except Exception:
-        return {"upside": False, "downside": False}
-    return out
-
-
-def cycle_levels(df):
-    if len(df) < 22:
-        return {}
-    try:
-        c1, c2, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
-        a = float(atr_series(df).iloc[-1])
-        v_avg = float(df["volume"].iloc[-22:-2].mean())
-        return {
-            "c1": {"low": float(c1["low"]), "high": float(c1["high"]), "close": float(c1["close"])},
-            "c2": {"low": float(c2["low"]), "high": float(c2["high"]), "close": float(c2["close"])},
-            "c3": {"low": float(c3["low"]), "high": float(c3["high"]), "close": float(c3["close"])},
-            "mid_c2": round((float(c2["high"]) + float(c2["low"])) / 2, 8),
-            "mid_c3": round((float(c3["high"]) + float(c3["low"])) / 2, 8),
-            "range_c3": round(float(c3["high"]) - float(c3["low"]), 8),
-            "atr": round(a, 8),
-            "bull_sweep_depth_atr": round((float(c1["low"]) - float(c2["low"])) / a, 2) if a > 0 else None,
-            "bear_sweep_depth_atr": round((float(c2["high"]) - float(c1["high"])) / a, 2) if a > 0 else None,
-            "vol_ratio_c2": round(float(c2["volume"]) / v_avg, 2) if v_avg > 0 else None,
-            "vol_ratio_c3": round(float(c3["volume"]) / v_avg, 2) if v_avg > 0 else None,
-        }
-    except Exception:
-        return {}
-
-
-def build_cycle_sync(dfs):
-    res = {}
-    for tf in ("4h", "6h", "12h", "1d"):
-        df = dfs.get(tf)
-        if df is None or len(df) < 3:
-            continue
-        res[tf + "_model"] = three_candle_model(df)
-        res[tf + "_candle"] = candle_metrics(df)
-        res[tf + "_fake_bos"] = detect_fake_bos(df)
-        res[tf + "_levels"] = cycle_levels(df)
-    return res
-
-
-def ltf_confirm(df15, df1h):
-    """Подтверждение направления на младших ТФ (15m/1h)."""
-    out = {}
-    for side, d in (("bull", 1), ("bear", -1)):
-        flags = {"body_dir": False, "micro_bos": False, "vol_ok": False, "ema_ok": False, "score": 0}
-        try:
-            c1, c2 = df15.iloc[-1], df15.iloc[-2]
-            close = float(c1["close"])
-            op = float(c1["open"])
-            body_dir = d * (close - op) > 0
-            micro_bos = d * (close - (float(c2["high"]) if d == 1 else float(c2["low"]))) > 0
-            avg20 = float(df15["volume"].iloc[-21:-1].mean())
-            vol_ok = avg20 > 0 and float(c1["volume"]) / avg20 >= 1.2
-            e20h = float(df1h["close"].ewm(span=20, adjust=False).mean().iloc[-1])
-            ema_ok = d * (close - e20h) > 0
-            ok = {
-                "body_dir": bool(body_dir),
-                "micro_bos": bool(micro_bos),
-                "vol_ok": bool(vol_ok),
-                "ema_ok": bool(ema_ok),
-            }
-            ok["score"] = sum(int(v) for v in ok.values())
-            flags = ok
-        except Exception:
-            pass
-        out[side] = flags
-    return out
 
 
 def evaluate(c, signal):
@@ -1297,6 +1374,8 @@ def evaluate(c, signal):
         rs_1h=c.get("rs_1h"),
         rs_4h=c.get("rs_4h"),
         strong_confirmed=False,
+        weak_raw_score=None,
+        weak_score=None,
         reason=" ".join(str(signal.get("reason", "")).split())[:300],
     )
     row.update({tf.upper(): c["bias_" + tf] for tf in TF})
@@ -1317,6 +1396,8 @@ def evaluate(c, signal):
     except (KeyError, TypeError, ValueError, OverflowError):
         return result("BLOCKED_BAD_LEVELS")
     row.update(entry=entry, stop=stop, tp1=tp1, tp2=tp2)
+    # buy:  stop < entry < tp1 < tp2
+    # sell: stop > entry > tp1 > tp2  (d=-1 инвертирует неравенства)
     if min(entry, stop, tp1, tp2) <= 0 or not d * stop < d * entry < d * tp1 < d * tp2:
         return result("BLOCKED_INVALID_LEVELS_" + action.upper())
     if abs(entry - c["price"]) / c["price"] > 0.03:
@@ -1355,9 +1436,9 @@ def evaluate(c, signal):
 
     _rs4 = c.get("rs_4h")
     if _rs4 is not None:
-        if d == 1 and _rs4 < -0.5:
+        if d == 1 and _rs4 < -RS_BLOCK_THRESHOLD:
             return result("BLOCKED_RS_BTC")
-        if d == -1 and _rs4 > 0.5:
+        if d == -1 and _rs4 > RS_BLOCK_THRESHOLD:
             return result("BLOCKED_RS_BTC")
 
     if strategy == "CycleSync":
@@ -1437,19 +1518,22 @@ def evaluate(c, signal):
                 return result("BLOCKED_IDM_" + side.upper() + "_UNSWEPT")
             if not c["displacement"][side]:
                 return result("BLOCKED_NO_" + side.upper() + "_DISPLACEMENT")
-        oi_block = oi.get("block_" + action)
-        if oi_block:
-            _sq_ok = (
-                oi_block in ("BLOCKED_OI_SHORT_COVERING", "BLOCKED_OI_LONG_LIQUIDATION")
-                and c.get("displacement", {}).get(side, False)
-                and _rs4 is not None
-                and ((action == "buy" and _rs4 > 0) or (action == "sell" and _rs4 < 0))
-                and (c["bias_4h"] == side + "ish" or c["bias_6h"] == side + "ish")
-            )
-            if not _sq_ok:
-                return result(oi_block)
-        if c["funding_extreme"] and d * (c["funding_rate"] or 0) > 0:
-            return result("BLOCKED_FUNDING_EXTREME")
+
+    # Риск-гейты OI/funding — безусловные (не зависят от score).
+    # Исключение — squeeze-паттерн: displacement + RS + согласие 4H/6H.
+    oi_block = oi.get("block_" + action)
+    if oi_block:
+        _sq_ok = (
+            oi_block in ("BLOCKED_OI_SHORT_COVERING", "BLOCKED_OI_LONG_LIQUIDATION")
+            and c.get("displacement", {}).get(side, False)
+            and _rs4 is not None
+            and ((action == "buy" and _rs4 > 0) or (action == "sell" and _rs4 < 0))
+            and (c["bias_4h"] == side + "ish" or c["bias_6h"] == side + "ish")
+        )
+        if not _sq_ok:
+            return result(oi_block)
+    if c["funding_extreme"] and d * (c["funding_rate"] or 0) > 0:
+        return result("BLOCKED_FUNDING_EXTREME")
     return result("CANDIDATE")
 
 
@@ -1484,6 +1568,7 @@ def advance(s, bars):
 
     def close(code, gross):
         _stop_pct = abs(s["entry"] - s["stop"]) / s["entry"] * 100 if s["entry"] else 0.0
+        # Round-trip cost 2×(fee+slip) в R-единицах через дистанцию стопа.
         _costs_r = 2 * (FEE_PCT_PER_SIDE + SLIPPAGE_PCT) / _stop_pct if _stop_pct > 0 else 0.0
         return dict(
             symbol=s["symbol"],
@@ -1517,12 +1602,13 @@ def advance(s, bars):
                 continue
             s["ts_entry"] = ts
             events.append("ENTRY")
-        high, low = (b.high, b.low) if d == 1 else (b.low, b.high)
-        fav = d * (high - entry)
-        adv = d * (entry - low)
-        hit1 = d * (high - s["tp1"]) >= 0
-        hit2 = d * (high - s["tp2"]) >= 0
-        stop = d * (low - (entry if s["tp1_hit"] else s["stop"])) <= 0
+        # fav_edge — экстремум в сторону позиции, adv_edge — против неё (зависит от d)
+        fav_edge, adv_edge = (b.high, b.low) if d == 1 else (b.low, b.high)
+        fav = d * (fav_edge - entry)
+        adv = d * (entry - adv_edge)
+        hit1 = d * (fav_edge - s["tp1"]) >= 0
+        hit2 = d * (fav_edge - s["tp2"]) >= 0
+        stop = d * (adv_edge - (entry if s["tp1_hit"] else s["stop"])) <= 0
         # Не угадываем порядок касаний внутри свечи.
         if entered_now and (stop or hit1):
             return close("AMBIGUOUS", None)
@@ -1568,7 +1654,7 @@ def book_result(state, row):
         bucket["closed_total"] += 1
         r = row["gross_r"]
         bucket["gross_r"] = round(bucket["gross_r"] + r, 6)
-        bucket["net_r"] = round(bucket.get("net_r", 0) + row.get("net_r", 0), 6)
+        bucket["net_r"] = round(bucket.get("net_r", 0) + (row.get("net_r") or 0), 6)
         bucket["wins" if r > 0 else "losses" if r < 0 else "flat"] += 1
         if result == "TIMEOUT":
             bucket["timeouts"] += 1
@@ -1584,12 +1670,35 @@ def book_result(state, row):
         state.setdefault("last_stops", {})[row["symbol"]] = ts
 
 
+def _update_messages(sym, s, events, result, partial=False):
+    parts = []
+    if "GAP" in events:
+        parts.append("Пропуск минутных свечей. Учёт приостановлен до получения данных.")
+    if "ENTRY" in events:
+        parts.append(f"Касание входа {s['entry']}.")
+    if "TP1" in events:
+        parts.append(f"TP1 {s['tp1']}. В модели закрыто 50%, стоп остатка на входе.")
+    if result:
+        value = result["gross_r"]
+        outcome = f"{value:+.3f}R до издержек" if value is not None else "в винрейт не входит"
+        net = result.get("net_r")
+        if net is not None:
+            outcome += f" · {net:+.3f}R net"
+        parts.append(f"{result['result']} · {outcome} · {result['hours_to_result']:.2f} ч от сигнала")
+    if partial and parts:
+        parts.append("(частичный прогресс, данные неполные)")
+    if not parts:
+        return None
+    return "Учёт сигнала " + sym + "\n" + "\n".join(parts)
+
+
 def update_open_signals(ex, state, t):
     for sym, old in list(state["open_signals"].items()):
         s = old.copy()
         end = min(int(t.timestamp()) // 60 * 60, s["deadline"])
         events = []
         result = None
+        error_kind = None
         try:
             while s["next_ts"] < end:
                 start = s["next_ts"]
@@ -1615,36 +1724,32 @@ def update_open_signals(ex, state, t):
                     break
                 s.pop("gap_at", None)
         except Exception as exc:
-            print(sym, "Ошибка минутных свечей", type(exc).__name__)
-            old["data_failures"] = int(old.get("data_failures", 0)) + 1
+            error_kind = type(exc).__name__
+            print(sym, "Ошибка минутных свечей", error_kind)
+
+        if error_kind:
+            # КРИТИЧНО: сохраняем продвинутый курсор s и накопленные события,
+            # чтобы не потерять ENTRY/TP1 при следующем запуске.
+            fails = int(old.get("data_failures", 0)) + 1
+            s["data_failures"] = fails
+            state["open_signals"][sym] = s
             save_state(state)
-            if old["data_failures"] == 3:
+            msg = _update_messages(sym, s, events, None, partial=True)
+            if msg:
+                send_tg(msg)
+            if fails == 3:
                 send_tg(f"⚠️ {sym} · 3 сбоя загрузки минутных свечей. Результат пока не определён.")
             continue
+
         s.pop("data_failures", None)
         state["open_signals"][sym] = s
         if result:
             book_result(state, result)
         save_state(state)
         flush_results(state)
-        messages = []
-        if "GAP" in events:
-            messages.append("Пропуск минутных свечей. Учёт приостановлен до получения данных.")
-        if "ENTRY" in events:
-            messages.append(f"Касание входа {s['entry']}.")
-        if "TP1" in events:
-            messages.append(f"TP1 {s['tp1']}. В модели закрыто 50%, стоп остатка на входе.")
-        if result:
-            value = result["gross_r"]
-            outcome = f"{value:+.3f}R до издержек" if value is not None else "в винрейт не входит"
-            net = result.get("net_r")
-            if net is not None:
-                outcome += f" · {net:+.3f}R net"
-            messages.append(
-                f"{result['result']} · {outcome} · {result['hours_to_result']:.2f} ч от сигнала"
-            )
-        if messages:
-            send_tg("Учёт сигнала " + sym + "\n" + "\n".join(messages))
+        msg = _update_messages(sym, s, events, result)
+        if msg:
+            send_tg(msg)
 
 
 # Telegram
@@ -1683,7 +1788,9 @@ def status_text(state):
         f"Статус · {state['last_run_utc'] or 'первый запуск'}\n"
         f"Пауза новых сигналов {'да' if state['paused'] else 'нет'}\n"
         f"Лимиты {MAX_SIGNALS_PER_RUN} за запуск, {MAX_SIGNALS_PER_DAY} за день UTC\n"
-        f"Score ≥ {MIN_SCORE}, R:R ≥ {MIN_RR}\nОтслеживаю {', '.join(opens) or '0'}\n"
+        f"Score ≥ {MIN_SCORE}, R:R ≥ {MIN_RR}\n"
+        f"Cooldown {COOLDOWN_MIN} мин, после стопа {COOLDOWN_AFTER_STOP_MIN} мин\n"
+        f"Отслеживаю {', '.join(opens) or '0'}\n"
         f"Сбоев подряд {state['consecutive_failures']}"
     )
 
@@ -1691,17 +1798,20 @@ def status_text(state):
 def stats_text(state):
     st = state["stats"]
     wr = f"{100 * st['wins'] / st['closed_total']:.1f}%" if st["closed_total"] else "—"
+    costs = 2 * (FEE_PCT_PER_SIDE + SLIPPAGE_PCT)
     lines = [
-        "Учёт сигналов по свечам · до издержек",
+        f"Учёт сигналов · gross и net (издержки ≈ {costs:.3f}% на круг)",
         f"Отправлено {st['total_signals']}, в работе {len(state['open_signals'])}",
         f"Закрыто однозначно {st['closed_total']}, из них по времени {st['timeouts']}",
         f"Плюс {st['wins']} / минус {st['losses']} / ноль {st['flat']}. Винрейт {wr}",
         f"Без входа {st['unfilled']}, неясный порядок {st['ambiguous']}",
-        f"TP1 в завершённых {st['tp1_hits']}, TP2 {st['tp2_hits']}, сумма {st['gross_r']:+.2f}R gross / {st.get('net_r', 0.0):+.2f}R net",
+        f"TP1 в завершённых {st['tp1_hits']}, TP2 {st['tp2_hits']}, сумма "
+        f"{st['gross_r']:+.2f}R gross / {st.get('net_r', 0.0):+.2f}R net",
     ]
     for k, v in st["by_strategy"].items():
         lines.append(
-            f"{k} · W {v['wins']} / L {v['losses']} / {v['gross_r']:+.2f}R gross / {v.get('net_r', 0.0):+.2f}R net"
+            f"{k} · W {v['wins']} / L {v['losses']} / "
+            f"{v['gross_r']:+.2f}R gross / {v.get('net_r', 0.0):+.2f}R net"
         )
     return "\n".join(lines)
 
@@ -1785,13 +1895,32 @@ def fmt(num):
     return "—" if num is None else f"{num:.10g}"
 
 
+def fmt_session_hl(shl):
+    if not shl:
+        return "—"
+    out = []
+    for name in ("asia", "london", "ny"):
+        w = shl.get(name)
+        if not w:
+            continue
+        marks = ""
+        if shl.get(name + "_high_swept"):
+            marks += "↑"
+        if shl.get(name + "_low_swept"):
+            marks += "↓"
+        out.append(f"{name} {fmt(w['high'])}/{fmt(w['low'])}{marks}")
+    return " · ".join(out) or "—"
+
+
 def messages(row, c):
     entry, stop = row["entry"], row["stop"]
     pos = calc_position(entry, stop, ACCOUNT_SIZE, RISK_PER_TRADE_PCT, LEVERAGE)
     bull = row["action"] == "buy"
     side = "bull" if bull else "bear"
+    strong_tag = " ✅" if row.get("strong_confirmed") else ""
     short = (
-        f"{'🟢' if bull else '🔴'} {row['symbol']} {row['action'].upper()} · {row['strategy']} · {row['score']}/100\n"
+        f"{'🟢' if bull else '🔴'} {row['symbol']} {row['action'].upper()} · "
+        f"{row['strategy']} · {row['score']}/100{strong_tag}\n"
         f"Вход {fmt(entry)} · стоп {fmt(stop)} ({row['stop_pct']:.2f}%)\n"
         f"TP1 {fmt(row['tp1'])} · TP2 {fmt(row['tp2'])} · R:R {row['rr']:.2f}\n"
         f"Расчёт ≈ {fmt(pos['qty'])} ед. актива · {pos['notional']:.2f} USDT\n"
@@ -1804,7 +1933,8 @@ def messages(row, c):
     extra = [
         row["symbol"] + " · " + c["asof_utc"],
         " | ".join(f"{tf} {c['bias_' + tf]}" for tf in TF),
-        f"Тренды {c['confluence']} · {c['regime']} · ADX {c['adx_15m']} · BBx {c['bb_width_ratio']} · {c['session']}",
+        f"Тренды {c['confluence']} · {c['regime']} · ADX {c['adx_15m']} · "
+        f"BBx {c['bb_width_ratio']} · {c['session']}",
         "SMC · "
         + " / ".join(
             k + " " + str(flags[side + "_" + k]) for k in ("sweep", "bos_choch", "fvg_near", "ob_near")
@@ -1825,16 +1955,19 @@ def messages(row, c):
         f"LTF-подтверждение 15m {side}: {lt.get('score', 0)}/4 "
         f"(body {lt.get('body_dir')}, bos {lt.get('micro_bos')}, vol {lt.get('vol_ok')}, ema {lt.get('ema_ok')})",
         f"EQH {flags['eqh_swept']} · EQL {flags['eql_swept']} · ретест {c['breakout_retest'][side]}",
-        f"IDM unswept {c['inducement'][side + '_unswept']} · импульс {c['displacement'][side]} · сдвиг SL {row['stop_adjusted']}",
+        f"IDM unswept {c['inducement'][side + '_unswept']} · импульс {c['displacement'][side]} · "
+        f"сдвиг SL {row['stop_adjusted']}",
         f"ATR {fmt(c['atr_15m'])} · мин. стоп {fmt(c['min_stop_dist'])} · {c['volatility_state']}",
         f"VWAP 24ч {fmt(c['vwap_15m_24h'])} / неделя {fmt(c['weekly_vwap'])} · RSI {c['rsi_15m']}",
         f"Дивергенции 1ч {c['rsi_div_1h']}, 4ч {c['rsi_div_4h']}",
         f"POC {fmt(vp.get('poc'))} · VAH {fmt(vp.get('vah'))} · VAL {fmt(vp.get('val'))} · {vp.get('position', '—')}",
-        f"Сессии UTC {c['session_hl']}",
-        f"Funding {fmt(c['funding_rate'])} · процентиль {fmt(c['funding_percentile'])} · экстремум {c['funding_extreme']}",
+        f"Сессии UTC {fmt_session_hl(c['session_hl'])}",
+        f"Funding {fmt(c['funding_rate'])} · процентиль {fmt(c['funding_percentile'])} · "
+        f"экстремум {c['funding_extreme']}",
         f"Изменение OI (%) 30м {fmt(c['oi_change_30m_pct'])} / 1ч {fmt(c['oi_change_1h_pct'])}",
         f"RS к BTC (п.п.) 1ч {fmt(c.get('rs_1h'))} / 4ч {fmt(c.get('rs_4h'))}",
-        f"BTC {c['btc_regime']} · F&G {c['fear_greed'] or '—'} · доминация {fmt(c['btc_dominance'])} · корр. {fmt(c['btc_corr_15m'])}",
+        f"BTC {c['btc_regime']} · F&G {c['fear_greed'] or '—'} · "
+        f"доминация {fmt(c['btc_dominance'])} · корр. {fmt(c['btc_corr_15m'])}",
         f"Открытие дня {fmt(c['daily_open'])} / недели {fmt(c['weekly_open'])} · Fib {c['fib_near']}",
         f"Оценка {row['raw_score']} − {row['penalty']} = {row['score']} · {c['oi_funding_eval']['summary']}",
         f"Подтверждена сильной моделью: {row.get('strong_confirmed', False)}",
@@ -1889,6 +2022,8 @@ def publish(state, candidates):
             log(row, "SEND_FAILED")
             failures += 1
             continue
+        # Клэмп на случай расхождения часов Telegram с локальными.
+        ts = max(int(ts), int(now.timestamp()))
         day = datetime.fromtimestamp(ts, UTC).date().isoformat()
         state["last_signals"][sym] = ts
         state["daily_counts"][day] = state["daily_counts"].get(day, 0) + 1
@@ -1904,9 +2039,19 @@ def publish(state, candidates):
 
 
 def record_failure(state, failed):
-    state["consecutive_failures"] = state["consecutive_failures"] + 1 if failed else 0
-    if state["consecutive_failures"] >= 3 and state["consecutive_failures"] % 3 == 0:
-        send_tg(f"⚠️ Сбоев подряд {state['consecutive_failures']}. Проверьте журнал и доступность API.")
+    """Алерт о серии сбоев не чаще раза в час, не на каждом третьем."""
+    if failed:
+        state["consecutive_failures"] = int(state.get("consecutive_failures", 0)) + 1
+        now = int(time.time())
+        last = int(state.get("last_failure_alert_at", 0))
+        if state["consecutive_failures"] >= 3 and (not last or now - last >= 3600):
+            send_tg(
+                f"⚠️ Сбоев подряд {state['consecutive_failures']}. Проверьте журнал и доступность API."
+            )
+            state["last_failure_alert_at"] = now
+    else:
+        state["consecutive_failures"] = 0
+        state["last_failure_alert_at"] = 0
 
 
 def scan(ex, state, t):
@@ -1938,16 +2083,19 @@ def scan(ex, state, t):
             continue
         if row["status"] == "CANDIDATE":
             if LLM_MODEL_STRONG and LLM_MODEL_STRONG != LLM_MODEL and strong_tried < STRONG_MAX_PER_RUN:
+                weak_raw, weak_score = int(row["raw_score"]), int(row["score"])
                 try:
                     strong_tried += 1
                     _sig2 = ask_model(c, LLM_MODEL_STRONG)
                     _row2 = evaluate(c, _sig2)
                     print(sym, "STRONG", _row2.get("status"))
+                    _row2["weak_raw_score"] = weak_raw
+                    _row2["weak_score"] = weak_score
                     if _row2["status"] != "CANDIDATE":
                         log(_row2, "STRONG_" + _row2["status"])
                         continue
+                    _row2["strong_confirmed"] = True
                     row = _row2
-                    row["strong_confirmed"] = True
                 except Exception as _exc:
                     print(sym, "STRONG error", type(_exc).__name__)
             candidates.append((row, c, ret))
@@ -2026,7 +2174,7 @@ def demo_frames(t):
     def make(idx):
         x = np.arange(len(idx), dtype=float)
         close = 100 + np.sin(x * 0.21) + 0.25 * np.cos(x * 0.51)
-        op = np.roll(close, 1)
+        op = np.roll(close, 1)  # wrap open[0] = close[-1] — артефакт демо, безвреден
         return pd.DataFrame(
             dict(
                 ts=[int(z.timestamp() * 1000) for z in idx],
@@ -2062,7 +2210,14 @@ def demo():
         t,
         dfs,
         (0.0001, 50, 1000, None, None),
-        dict(btc_regime="neutral", btc_ret=None, fear_greed=None, btc_dominance=None),
+        dict(
+            btc_regime="neutral",
+            btc_ret=None,
+            fear_greed=None,
+            btc_dominance=None,
+            btc_ret_1h=None,
+            btc_ret_4h=None,
+        ),
     )
     json.dumps(c, allow_nan=False)
     if "4h_levels" not in c.get("cycle_sync", {}) or "bull" not in c.get("ltf_confirm", {}):
@@ -2088,8 +2243,11 @@ def demo():
     result, _ = advance(s, bars)
     if not result or result["result"] != "BE_AFTER_TP1" or result["gross_r"] != 1.0:
         raise RuntimeError("Проверка частичного выхода не прошла")
+    if result.get("net_r") is None or result["net_r"] >= result["gross_r"]:
+        raise RuntimeError("Проверка net_r не прошла")
     print(
-        "Офлайн-проверка пройдена. Искусственные свечи, 8 таймфреймов, CycleSync-уровни, LTF, WAIT, вход → TP1 → безубыток остатка."
+        "Офлайн-проверка пройдена. Искусственные свечи, 8 таймфреймов, CycleSync-уровни, LTF, WAIT, "
+        "вход → TP1 → безубыток остатка, net_r < gross_r."
     )
     print("Нет сетевых запросов и записи состояния. Справка по запуску — --help.")
     return 0
@@ -2121,6 +2279,66 @@ def check_market():
     return int(failed)
 
 
+def doctor():
+    """Диагностика настроек и состояния без сетевых запросов."""
+    print("=== Настройки ===")
+    print(f"DATA_DIR          : {DATA}")
+    print(f"SYMBOLS ({len(SYMBOLS)})     : {', '.join(SYMBOLS)}")
+    print(f"LLM_URL           : {LLM_URL}")
+    print(f"LLM_MODEL         : {LLM_MODEL}")
+    tag = " (= основная, strong отключён)" if LLM_MODEL_STRONG == LLM_MODEL else ""
+    print(f"LLM_MODEL_STRONG  : {LLM_MODEL_STRONG}{tag}")
+    print(f"LLM_RETRY_ATTEMPTS: {LLM_RETRY_ATTEMPTS}")
+    print(f"LLM_TIMEOUT_S     : {LLM_TIMEOUT_S} / STRONG_TIMEOUT_S: {STRONG_TIMEOUT_S}")
+    print(f"TG_BOT_TOKEN      : {'set' if TOKEN else 'нет'}")
+    print(f"TG_CHAT_ID        : {'set' if CHAT else 'нет'}")
+    print(f"TG_ADMIN_ID       : {'set' if ADMIN else 'нет'}")
+    print(f"LLM_API_KEY       : {'set' if API_KEY else 'нет'}")
+    print(f"MIN_SCORE={MIN_SCORE} MIN_RR={MIN_RR} MIN_STOP_PCT={MIN_STOP_PCT}%")
+    print(f"LEVERAGE={LEVERAGE}x ACCOUNT_SIZE={ACCOUNT_SIZE} RISK_PER_TRADE={RISK_PER_TRADE_PCT}%")
+    print(f"COOLDOWN_MIN={COOLDOWN_MIN} COOLDOWN_AFTER_STOP_MIN={COOLDOWN_AFTER_STOP_MIN}")
+    print(f"MAX_SIGNALS_PER_RUN={MAX_SIGNALS_PER_RUN} MAX_SIGNALS_PER_DAY={MAX_SIGNALS_PER_DAY}")
+    print(f"TIME_STOP_HOURS={TIME_STOP_HOURS} HEARTBEAT_HOUR_UTC={HEARTBEAT_HOUR_UTC}")
+    print(f"FEE_PCT_PER_SIDE={FEE_PCT_PER_SIDE}% SLIPPAGE_PCT={SLIPPAGE_PCT}%")
+    print(f"RS_BLOCK_THRESHOLD={RS_BLOCK_THRESHOLD}")
+    print(
+        f"CYCLE_MIN_SWEEP_ATR={CYCLE_MIN_SWEEP_ATR} CYCLE_MIN_SWEEP_VOL={CYCLE_MIN_SWEEP_VOL} "
+        f"CYCLE_FAKE_BOS_PENALTY={CYCLE_FAKE_BOS_PENALTY}"
+    )
+    print(f"QUIET_HOURS_UTC={sorted(QUIET_HOURS_UTC)} BLOCK_WEEKENDS={BLOCK_WEEKENDS}")
+    print(f"NEWS_BLACKOUT_UTC={NEWS_BLACKOUT_UTC}")
+    print(f"NEWS_BEFORE_MIN={NEWS_BEFORE_MIN} NEWS_AFTER_MIN={NEWS_AFTER_MIN}")
+    print()
+
+    print("=== Валидация ===")
+    try:
+        validate_settings()
+        print("OK — все параметры в порядке.")
+    except ValueError as exc:
+        print("ОШИБКА:", exc)
+    print()
+
+    print("=== Состояние ===")
+    try:
+        state = load_state()
+        print(f"last_run_utc={state['last_run_utc']}")
+        print(f"paused={state['paused']} consecutive_failures={state['consecutive_failures']}")
+        print(f"open_signals={list(state['open_signals'].keys())}")
+        print(
+            f"daily_counts(сегодня)={state['daily_counts'].get(utcnow().date().isoformat(), 0)}"
+            f"/{MAX_SIGNALS_PER_DAY}"
+        )
+        print()
+        print(stats_text(state))
+    except Exception as exc:
+        print("Нет состояния или ошибка:", type(exc).__name__, str(exc)[:120])
+    print()
+
+    print("=== Последние статусы ===")
+    print(blocks_text())
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
@@ -2131,12 +2349,17 @@ def main():
     group.add_argument(
         "--run", action="store_true", help="один рабочий цикл, с запросами к API и отправкой в Telegram"
     )
+    group.add_argument(
+        "--doctor", action="store_true", help="диагностика настроек и состояния без сети"
+    )
     args = parser.parse_args()
     try:
         if args.run:
             return run_once()
         if args.check_market:
             return check_market()
+        if args.doctor:
+            return doctor()
         return demo()
     except (ValueError, RuntimeError) as exc:
         if args.run and (not TOKEN or not CHAT or not API_KEY):
