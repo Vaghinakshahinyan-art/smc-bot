@@ -6,6 +6,7 @@ import csv
 import json
 import math
 import os
+import random
 import re
 import shutil
 import time
@@ -78,9 +79,22 @@ CYCLE_MIN_SWEEP_ATR = float(os.getenv("CYCLE_MIN_SWEEP_ATR", "0.25"))
 CYCLE_MIN_SWEEP_VOL = float(os.getenv("CYCLE_MIN_SWEEP_VOL", "0.8"))
 CYCLE_FAKE_BOS_PENALTY = int(os.getenv("CYCLE_FAKE_BOS_PENALTY", "5"))
 RS_BLOCK_THRESHOLD = float(os.getenv("RS_BLOCK_THRESHOLD", "0.5"))
+# --- Новые риск-гейты ---
+KILL_CONSECUTIVE_STOPS = int(os.getenv("KILL_CONSECUTIVE_STOPS", "5"))
+KILL_WEEK_NET_R = float(os.getenv("KILL_WEEK_NET_R", "-8.0"))
+FUNDING_HOURS_UTC = set(map(int, values("FUNDING_HOURS_UTC", "0,8,16")))
+FUNDING_WINDOW_MIN = int(os.getenv("FUNDING_WINDOW_MIN", "15"))
+BTC_CASCADE_PCT = float(os.getenv("BTC_CASCADE_PCT", "2.0"))
+MIN_24H_QUOTE_VOLUME = float(os.getenv("MIN_24H_QUOTE_VOLUME", "10000000"))
+MAX_SPREAD_PCT = float(os.getenv("MAX_SPREAD_PCT", "0.2"))
+MIN_DEPTH_MULT = float(os.getenv("MIN_DEPTH_MULT", "5"))
+STOP_JITTER_ATR = float(os.getenv("STOP_JITTER_ATR", "0.15"))
+RULE_SKIP_BELOW = int(os.getenv("RULE_SKIP_BELOW", "45"))
+FALLBACK_RULE = os.getenv("FALLBACK_RULE", "false").lower() in {"true", "yes", "1"}
 TF = ("1M", "1w", "1d", "12h", "6h", "4h", "1h")
 COLUMNS = ["ts", "open", "high", "low", "close", "volume"]
 STRATEGIES = {"SMC", "TrendPullback", "Breakout", "CycleSync"}
+WEEKDAYS = {"MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6}
 LOG_FIELDS = (
     "ts_utc symbol status strategy action entry stop tp1 tp2 rr score stop_pct regime session "
     "1M 1W 1D 12H 6H 4H 1H smc_bull smc_bear funding oi_change_30m fib_near reason "
@@ -121,7 +135,18 @@ def session_info(t):
 
 def in_news_blackout(t):
     for token in NEWS_BLACKOUT_UTC:
-        if re.fullmatch(r"\d{1,2}:\d{2}", token):
+        occurrences = []
+        if token.startswith("W:"):
+            try:
+                _, wd, hh, mm = token.split(":")
+                weekday = WEEKDAYS[wd.upper()]
+                hour, minute = int(hh), int(mm)
+                base = t.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                event = base + timedelta(days=(weekday - base.weekday()) % 7)
+                occurrences = [event + timedelta(days=7 * d) for d in (-1, 0, 1)]
+            except Exception:
+                continue
+        elif re.fullmatch(r"\d{1,2}:\d{2}", token):
             hour, minute = map(int, token.split(":"))
             event = t.replace(hour=hour, minute=minute, second=0, microsecond=0)
             occurrences = [event + timedelta(days=d) for d in (-1, 0, 1)]
@@ -129,9 +154,19 @@ def in_news_blackout(t):
             event = datetime.fromisoformat(token.replace("Z", "+00:00"))
             occurrences = [event.astimezone(UTC) if event.tzinfo else event.replace(tzinfo=UTC)]
         if any(
-            -NEWS_BEFORE_MIN * 60 <= (t - e).total_seconds() <= NEWS_AFTER_MIN * 60 for e in occurrences
+            -NEWS_BEFORE_MIN * 60 <= (t - e).total_seconds() <= NEWS_AFTER_MIN * 60
+            for e in occurrences
         ):
             return True
+    return False
+
+
+def in_funding_window(t):
+    for h in FUNDING_HOURS_UTC:
+        for d in (-1, 0, 1):
+            ev = t.replace(hour=h, minute=0, second=0, microsecond=0) + timedelta(days=d)
+            if abs((t - ev).total_seconds()) <= FUNDING_WINDOW_MIN * 60:
+                return True
     return False
 
 
@@ -161,6 +196,15 @@ def validate_settings():
         and CYCLE_MIN_SWEEP_VOL >= 0
         and CYCLE_FAKE_BOS_PENALTY >= 0
         and RS_BLOCK_THRESHOLD >= 0
+        and BTC_CASCADE_PCT >= 0
+        and MIN_24H_QUOTE_VOLUME >= 0
+        and MAX_SPREAD_PCT >= 0
+        and MIN_DEPTH_MULT >= 0
+        and KILL_CONSECUTIVE_STOPS > 0
+        and STOP_JITTER_ATR >= 0
+        and 0 <= RULE_SKIP_BELOW <= 100
+        and FUNDING_WINDOW_MIN >= 0
+        and FUNDING_HOURS_UTC <= set(range(24))
         and 0 <= HEARTBEAT_HOUR_UTC < 24
         and QUIET_HOURS_UTC <= set(range(24))
         and 0 < LEVERAGE
@@ -179,6 +223,7 @@ def validate_settings():
             NEWS_BEFORE_MIN,
             NEWS_AFTER_MIN,
             STRONG_MAX_PER_RUN,
+            FUNDING_WINDOW_MIN,
         )
         >= 0
     ):
@@ -223,6 +268,9 @@ def default_state():
         last_stops={},
         consecutive_failures=0,
         last_failure_alert_at=0,
+        consecutive_stops=0,
+        r_by_day={},
+        kill_switch_reason=None,
         last_run_utc=None,
         results_pending=[],
     )
@@ -241,6 +289,11 @@ def load_state():
         raise ValueError("Неизвестная версия state.json. Выберите отдельный DATA_DIR.")
     if not isinstance(state.get("last_stops"), dict):
         state["last_stops"] = {}
+    if not isinstance(state.get("r_by_day"), dict):
+        state["r_by_day"] = {}
+    if not isinstance(state.get("consecutive_stops"), int):
+        state["consecutive_stops"] = 0
+    state.setdefault("kill_switch_reason", None)
     state["stats"].setdefault("net_r", 0)
     for _bucket in state["stats"].get("by_strategy", {}).values():
         if isinstance(_bucket, dict):
@@ -422,7 +475,6 @@ def frames(ex, sym, at):
     h = fetch(ex, sym, "1h", 740, ms)
     four = fetch(ex, sym, "4h", 150, ms)
     days = fetch(ex, sym, "1d", 1000, ms)
-    # 1d: ≥20 баров — get_bias требует ≥8, но свинг-структура на 1D должна быть осмысленной
     for table, unit, minimum in ((d15, 900, 96), (h, 3600, 60), (four, 14400, 20), (days, 86400, 20)):
         step = unit * 1000
         if (
@@ -688,7 +740,6 @@ def detect_order_blocks(df):
 
 
 def detect_eqh_eql(df):
-    # Опорные уровни должны быть подтверждены до свечей проверки.
     highs, lows = all_swings(df.iloc[:-6], lookback=80)
 
     def cluster(pts):
@@ -785,7 +836,6 @@ def detect_inducement(df15, df1h, price, atr_val):
 
 
 def check_displacement(df15, df1h, atr15):
-    """Импульс на 15m и/или 1h. При противоречии ТФ — ни одна сторона не подтверждена."""
     out = {"bull": False, "bear": False, "body_atr": 0.0, "vol_ratio": 0.0, "source": None}
     if len(df15) < 3 or len(df1h) < 15:
         return out
@@ -814,7 +864,6 @@ def check_displacement(df15, df1h, atr15):
 
 
 def evaluate_oi_funding(price, df1h, oi_chg_30m, oi_chg_1h, funding, funding_pctl, funding_extreme):
-    # Как в исходнике, изменение цены по двум закрытым часовым свечам.
     chg = round(float(df1h.close.iloc[-1] / df1h.close.iloc[-2] - 1) * 100, 2)
     out = dict(price_chg_1h_pct=chg, penalty_buy=0, penalty_sell=0, block_buy=None, block_sell=None)
     notes = []
@@ -993,7 +1042,6 @@ def three_candle_model(df):
     c3_h, c3_l, c3_c = float(c3["high"]), float(c3["low"]), float(c3["close"])
     c3_o = float(c3["open"])
     out = {"bull": False, "bear": False}
-    # Bull: c2 сняла low c1 и закрылась внутри c1; c3 — бычья, выше c2.close и выше c1.close
     if (
         c2_l < c1_l
         and c1_l <= c2_c <= c1_h
@@ -1003,7 +1051,6 @@ def three_candle_model(df):
         and c3_c > c1_c
     ):
         out["bull"] = True
-    # Bear: зеркально
     if (
         c2_h > c1_h
         and c1_l <= c2_c <= c1_h
@@ -1093,7 +1140,6 @@ def build_cycle_sync(dfs):
 
 
 def ltf_confirm(df15, df1h):
-    """Подтверждение направления на младших ТФ (15m/1h)."""
     empty = {"body_dir": False, "micro_bos": False, "vol_ok": False, "ema_ok": False, "score": 0}
     out = {"bull": dict(empty), "bear": dict(empty)}
     if len(df15) < 21 or len(df1h) < 20:
@@ -1173,7 +1219,6 @@ def build_context(sym, t, dfs, deriv, shared):
     highs, lows = all_swings(a)
     ret = returns(a)
 
-    # RS к BTC по закрытым 1h/4h свечам, в процентных пунктах.
     try:
         _p1h = float(h.close.iloc[-1] / h.close.iloc[-2] - 1) if len(h) >= 2 else None
         _p4h = float(f.close.iloc[-1] / f.close.iloc[-2] - 1) if len(f) >= 2 else None
@@ -1215,11 +1260,12 @@ def build_context(sym, t, dfs, deriv, shared):
         funding_rate=funding,
         funding_percentile=pctl,
         funding_extreme=extreme,
-        # holdVol — в контрактах MEXC, не в базовом активе. Относительные изменения безопасны.
         open_interest_contracts=oi,
         oi_change_30m_pct=oi30,
         oi_change_1h_pct=oi60,
         btc_corr_15m=correlation(ret, shared["btc_ret"]),
+        btc_ret_1h=shared.get("btc_ret_1h"),
+        btc_ret_4h=shared.get("btc_ret_4h"),
         rs_1h=rs_1h,
         rs_4h=rs_4h,
         btc_regime=shared["btc_regime"],
@@ -1332,6 +1378,68 @@ def calc_position(entry, stop, account_size, risk_pct, leverage):
     return dict(qty=qty, notional=qty * entry, margin=qty * entry / leverage, risk_usd=dist * qty)
 
 
+# Правила без LLM (rule_score / rule_signal)
+def rule_score(c, action):
+    side = "bull" if action == "buy" else "bear"
+    opp = "bear" if side == "bull" else "bull"
+    f = c["smc_flags"]
+    s = 50
+    s += 15 if f["smc_" + side + "_ready"] else 0
+    s += 5 if f[side + "_sweep"] else 0
+    s += 5 if f[side + "_bos_choch"] else 0
+    s += 4 if f[side + "_fvg_near"] else 0
+    s += 4 if f[side + "_ob_near"] else 0
+    s += 8 if c["displacement"][side] else 0
+    s -= 10 if c["inducement"][side + "_unswept"] else 0
+    s += 6 if c["bias_4h"] == side + "ish" else 0
+    s += 4 if c["bias_1d"] == side + "ish" else 0
+    s += 2 * min(c["confluence"][side + "_count"], 7)
+    if c["regime"].startswith("trending"):
+        s += 4 if ((c["regime"] == "trending_up") == (side == "bull")) else -4
+    rs = c.get("rs_4h")
+    if rs is not None:
+        good = (side == "bull" and rs > 0) or (side == "bear" and rs < 0)
+        s += 5 if good else -5
+    if c["bias_4h"] == opp + "ish":
+        s -= 20
+    if c["bias_1d"] == opp + "ish":
+        s -= 10
+    return max(0, min(100, s))
+
+
+def rule_signal(c):
+    rb, rs = rule_score(c, "buy"), rule_score(c, "sell")
+    side = "buy" if rb >= rs else "sell"
+    sc = max(rb, rs)
+    if sc < MIN_SCORE:
+        return {"action": "wait", "strategy": "wait", "score": sc, "reason": "rule: ниже порога"}
+    d = 1 if side == "buy" else -1
+    entry = c["price"]
+    risk = c["min_stop_dist"]
+    stop = entry - d * risk
+    tp1 = entry + d * MIN_RR * risk
+    tp2 = entry + d * (MIN_RR + 1.5) * risk
+    s_side = "bull" if side == "buy" else "bear"
+    if c["smc_flags"]["smc_" + s_side + "_ready"]:
+        strategy = "SMC"
+    elif c["breakout_retest"][s_side] and c["vol_ratio_15m"] > 1.5:
+        strategy = "Breakout"
+    elif c["regime"] in ("trending_up", "trending_down"):
+        strategy = "TrendPullback"
+    else:
+        strategy = "SMC"
+    return {
+        "action": side,
+        "strategy": strategy,
+        "entry": entry,
+        "stop": stop,
+        "tp1": tp1,
+        "tp2": tp2,
+        "score": int(sc),
+        "reason": "rule: deterministic",
+    }
+
+
 def evaluate(c, signal):
     if not isinstance(signal, dict):
         raise ValueError("Ожидался словарь")
@@ -1396,8 +1504,6 @@ def evaluate(c, signal):
     except (KeyError, TypeError, ValueError, OverflowError):
         return result("BLOCKED_BAD_LEVELS")
     row.update(entry=entry, stop=stop, tp1=tp1, tp2=tp2)
-    # buy:  stop < entry < tp1 < tp2
-    # sell: stop > entry > tp1 > tp2  (d=-1 инвертирует неравенства)
     if min(entry, stop, tp1, tp2) <= 0 or not d * stop < d * entry < d * tp1 < d * tp2:
         return result("BLOCKED_INVALID_LEVELS_" + action.upper())
     if abs(entry - c["price"]) / c["price"] > 0.03:
@@ -1409,6 +1515,14 @@ def evaluate(c, signal):
     entry, stop, moved = adjust_stop_away_from_pools(
         action, entry, stop, pools("eqh"), pools("eql"), c["atr_15m"]
     )
+    if stop <= 0:
+        return result("BLOCKED_ADJUSTED_STOP")
+    if STOP_JITTER_ATR > 0:
+        seed = f"{c['symbol']}-{int(c['last_bar_ms']) // 900000}-{action}"
+        jitter = random.Random(seed).uniform(0, STOP_JITTER_ATR) * c["atr_15m"]
+        if jitter > 0:
+            stop = stop - d * jitter
+            moved = True
     if stop <= 0:
         return result("BLOCKED_ADJUSTED_STOP")
     dist = abs(entry - stop)
@@ -1440,6 +1554,13 @@ def evaluate(c, signal):
             return result("BLOCKED_RS_BTC")
         if d == -1 and _rs4 > RS_BLOCK_THRESHOLD:
             return result("BLOCKED_RS_BTC")
+
+    _btc1 = c.get("btc_ret_1h")
+    if _btc1 is not None:
+        if d == 1 and _btc1 <= -BTC_CASCADE_PCT / 100:
+            return result("BLOCKED_BTC_CASCADE")
+        if d == -1 and _btc1 >= BTC_CASCADE_PCT / 100:
+            return result("BLOCKED_BTC_CASCADE")
 
     if strategy == "CycleSync":
         cy = c.get("cycle_sync", {})
@@ -1519,8 +1640,6 @@ def evaluate(c, signal):
             if not c["displacement"][side]:
                 return result("BLOCKED_NO_" + side.upper() + "_DISPLACEMENT")
 
-    # Риск-гейты OI/funding — безусловные (не зависят от score).
-    # Исключение — squeeze-паттерн: displacement + RS + согласие 4H/6H.
     oi_block = oi.get("block_" + action)
     if oi_block:
         _sq_ok = (
@@ -1568,7 +1687,6 @@ def advance(s, bars):
 
     def close(code, gross):
         _stop_pct = abs(s["entry"] - s["stop"]) / s["entry"] * 100 if s["entry"] else 0.0
-        # Round-trip cost 2×(fee+slip) в R-единицах через дистанцию стопа.
         _costs_r = 2 * (FEE_PCT_PER_SIDE + SLIPPAGE_PCT) / _stop_pct if _stop_pct > 0 else 0.0
         return dict(
             symbol=s["symbol"],
@@ -1602,14 +1720,12 @@ def advance(s, bars):
                 continue
             s["ts_entry"] = ts
             events.append("ENTRY")
-        # fav_edge — экстремум в сторону позиции, adv_edge — против неё (зависит от d)
         fav_edge, adv_edge = (b.high, b.low) if d == 1 else (b.low, b.high)
         fav = d * (fav_edge - entry)
         adv = d * (entry - adv_edge)
         hit1 = d * (fav_edge - s["tp1"]) >= 0
         hit2 = d * (fav_edge - s["tp2"]) >= 0
         stop = d * (adv_edge - (entry if s["tp1_hit"] else s["stop"])) <= 0
-        # Не угадываем порядок касаний внутри свечи.
         if entered_now and (stop or hit1):
             return close("AMBIGUOUS", None)
         if stop and (hit2 if s["tp1_hit"] else hit1):
@@ -1631,7 +1747,6 @@ def advance(s, bars):
         if hit2:
             excursion(abs(s["tp2"] - entry), 0)
             return close("TP2", 0.5 * (r1 + r2))
-        # Не включаем экстремумы до входа или после выхода.
         if entered_now:
             excursion(d * (b.close - entry), d * (entry - b.close))
         else:
@@ -1668,6 +1783,32 @@ def book_result(state, row):
         except Exception:
             ts = int(time.time())
         state.setdefault("last_stops", {})[row["symbol"]] = ts
+    if result not in ("UNFILLED", "AMBIGUOUS"):
+        day = (row.get("ts_closed") or "")[:10]
+        if day:
+            rb = state.setdefault("r_by_day", {})
+            rb[day] = round(rb.get(day, 0) + (row.get("net_r") or 0), 6)
+        if result == "STOP":
+            state["consecutive_stops"] = int(state.get("consecutive_stops", 0)) + 1
+        else:
+            state["consecutive_stops"] = 0
+
+
+def check_kill_switch(state, t):
+    if state["paused"]:
+        return
+    stops = int(state.get("consecutive_stops", 0))
+    since = (t.date() - timedelta(days=7)).isoformat()
+    week = sum(v for k, v in state.get("r_by_day", {}).items() if k >= since)
+    reason = None
+    if stops >= KILL_CONSECUTIVE_STOPS:
+        reason = f"{stops} стопов подряд"
+    elif week <= KILL_WEEK_NET_R:
+        reason = f"net_r за 7 дней {week:+.2f}R"
+    if reason:
+        state["paused"] = True
+        state["kill_switch_reason"] = reason
+        send_tg(f"🛑 Kill-switch: {reason}. Новые сигналы остановлены. /resume после разбора.")
 
 
 def _update_messages(sym, s, events, result, partial=False):
@@ -1728,8 +1869,6 @@ def update_open_signals(ex, state, t):
             print(sym, "Ошибка минутных свечей", error_kind)
 
         if error_kind:
-            # КРИТИЧНО: сохраняем продвинутый курсор s и накопленные события,
-            # чтобы не потерять ENTRY/TP1 при следующем запуске.
             fails = int(old.get("data_failures", 0)) + 1
             s["data_failures"] = fails
             state["open_signals"][sym] = s
@@ -1754,7 +1893,6 @@ def update_open_signals(ex, state, t):
 
 # Telegram
 def send_tg(text):
-    """Timestamp подтверждённого сообщения. Не повторяем POST вслепую после тайм-аута."""
     try:
         for attempt in range(2):
             r = requests.post(
@@ -1784,14 +1922,16 @@ def status_text(state):
         s + (" (ожидание)" if x["ts_entry"] is None else " (вход)")
         for s, x in state["open_signals"].items()
     ]
+    ks = state.get("kill_switch_reason")
+    ks_line = f"\nKill-switch: {ks}" if ks else ""
     return (
         f"Статус · {state['last_run_utc'] or 'первый запуск'}\n"
-        f"Пауза новых сигналов {'да' if state['paused'] else 'нет'}\n"
+        f"Пауза новых сигналов {'да' if state['paused'] else 'нет'}{ks_line}\n"
         f"Лимиты {MAX_SIGNALS_PER_RUN} за запуск, {MAX_SIGNALS_PER_DAY} за день UTC\n"
         f"Score ≥ {MIN_SCORE}, R:R ≥ {MIN_RR}\n"
         f"Cooldown {COOLDOWN_MIN} мин, после стопа {COOLDOWN_AFTER_STOP_MIN} мин\n"
         f"Отслеживаю {', '.join(opens) or '0'}\n"
-        f"Сбоев подряд {state['consecutive_failures']}"
+        f"Сбоев подряд {state['consecutive_failures']} · стопов подряд {state.get('consecutive_stops', 0)}"
     )
 
 
@@ -1873,6 +2013,9 @@ def poll_telegram(state):
         cmd = word[0].split("@")[0]
         if cmd in ("/pause", "/resume"):
             state["paused"] = cmd == "/pause"
+            if cmd == "/resume":
+                state["consecutive_stops"] = 0
+                state["kill_switch_reason"] = None
             save_state(state)
             send_tg(
                 "Новые сигналы на паузе. Учёт прежних продолжается. /resume"
@@ -1994,9 +2137,48 @@ def log(row, status):
     write_csv("signals_log.csv", LOG_FIELDS, dict(row, status=status))
 
 
-def publish(state, candidates):
+def liquidity_gate(ex, sym, notional):
+    try:
+        name = market(ex, sym)
+        t = ex.fetch_ticker(name)
+        qv = t.get("quoteVolume")
+        if qv is not None and qv < MIN_24H_QUOTE_VOLUME:
+            return "BLOCKED_VOLUME_24H"
+        ob = ex.fetch_order_book(name, 20)
+        bids, asks = ob.get("bids") or [], ob.get("asks") or []
+        if not bids or not asks:
+            return "BLOCKED_ORDERBOOK"
+        bid, ask = float(bids[0][0]), float(asks[0][0])
+        mid = (bid + ask) / 2
+        if mid <= 0:
+            return "BLOCKED_ORDERBOOK"
+        if (ask - bid) / mid * 100 > MAX_SPREAD_PCT:
+            return "BLOCKED_SPREAD"
+        depth = sum(float(p) * float(q) for p, q in bids if float(p) >= mid * 0.99)
+        depth += sum(float(p) * float(q) for p, q in asks if float(p) <= mid * 1.01)
+        if depth < MIN_DEPTH_MULT * notional:
+            return "BLOCKED_DEPTH"
+    except Exception as exc:
+        print("liquidity_gate", sym, type(exc).__name__)
+        return "BLOCKED_LIQUIDITY_CHECK"
+    return None
+
+
+def open_position_returns(ex, state, t):
+    ms = int(t.timestamp() * 1000)
+    out = {}
+    for sym in list(state["open_signals"].keys()):
+        try:
+            out[sym] = returns(fetch(ex, sym, "15m", 80, ms))
+        except Exception:
+            continue
+    return out
+
+
+def publish(ex, state, candidates):
     selected = []
     failures = 0
+    open_rets = open_position_returns(ex, state, utcnow())
     for row, c, ret in sorted(candidates, key=lambda cand: cand[0]["score"], reverse=True):
         sym = row["symbol"]
         now = utcnow()
@@ -2005,6 +2187,8 @@ def publish(state, candidates):
             code = "BLOCKED_MAX_PER_RUN"
         elif state["paused"] or blocked_time(now):
             code = "BLOCKED_TIME"
+        elif in_funding_window(now):
+            code = "BLOCKED_FUNDING_WINDOW"
         elif int(now.timestamp() * 1000) >= c["last_bar_ms"] + 2 * 900000:
             code = "BLOCKED_STALE_CANDLE"
         if not code:
@@ -2013,6 +2197,17 @@ def publish(state, candidates):
                 if corr is None or abs(corr) > MAX_CANDIDATE_CORR:
                     code = "BLOCKED_CORR_" + chosen
                     break
+        if not code:
+            for open_sym, oret in open_rets.items():
+                corr = correlation(ret, oret)
+                if corr is not None and abs(corr) > MAX_CANDIDATE_CORR:
+                    code = "BLOCKED_CORR_OPEN_" + open_sym
+                    break
+        if not code:
+            _pos = calc_position(
+                row["entry"], row["stop"], ACCOUNT_SIZE, RISK_PER_TRADE_PCT, LEVERAGE
+            )
+            code = liquidity_gate(ex, sym, _pos["notional"])
         if code:
             log(row, code)
             continue
@@ -2022,7 +2217,6 @@ def publish(state, candidates):
             log(row, "SEND_FAILED")
             failures += 1
             continue
-        # Клэмп на случай расхождения часов Telegram с локальными.
         ts = max(int(ts), int(now.timestamp()))
         day = datetime.fromtimestamp(ts, UTC).date().isoformat()
         state["last_signals"][sym] = ts
@@ -2039,7 +2233,6 @@ def publish(state, candidates):
 
 
 def record_failure(state, failed):
-    """Алерт о серии сбоев не чаще раза в час, не на каждом третьем."""
     if failed:
         state["consecutive_failures"] = int(state.get("consecutive_failures", 0)) + 1
         now = int(time.time())
@@ -2072,12 +2265,29 @@ def scan(ex, state, t):
             dfs = frames(ex, sym, t)
             deriv = derivatives(ex, state, sym, int(time.time()))
             c, ret = build_context(sym, t, dfs, deriv, shared)
+            _rbest = max(rule_score(c, "buy"), rule_score(c, "sell"))
+            if RULE_SKIP_BELOW > 0 and _rbest < RULE_SKIP_BELOW:
+                log(
+                    {"symbol": sym, "ts_utc": t.isoformat(), "reason": f"rule_score {_rbest}"},
+                    "RULE_SKIP_LLM",
+                )
+                continue
             stage = "LLM"
             row = evaluate(c, ask_model(c))
         except Exception as exc:
             errors += 1
             response = getattr(exc, "response", None)
             detail = f"HTTP {response.status_code}" if response is not None else type(exc).__name__
+            if FALLBACK_RULE and stage == "LLM":
+                try:
+                    _row_fb = evaluate(c, rule_signal(c))
+                    if _row_fb["status"] == "CANDIDATE":
+                        _row_fb["reason"] = "rule fallback (LLM error): " + _row_fb["reason"]
+                        log(_row_fb, "RULE_FALLBACK")
+                        candidates.append((_row_fb, c, ret))
+                        continue
+                except Exception:
+                    pass
             log(dict(symbol=sym, ts_utc=t.isoformat(), reason=detail), stage + "_ERROR")
             print(sym, detail)
             continue
@@ -2118,7 +2328,7 @@ def scan(ex, state, t):
                     state["last_near_alert"][sym] = sent
                     near_sent = True
     save_state(state)
-    sent, failed = publish(state, candidates)
+    sent, failed = publish(ex, state, candidates)
     return (attempted > 0 and errors == attempted) or (failed > 0 and not sent)
 
 
@@ -2140,6 +2350,8 @@ def run_once():
         state["last_stops"] = {
             k: v for k, v in state.get("last_stops", {}).items() if t.timestamp() - v < 7 * 86400
         }
+        state["r_by_day"] = {k: v for k, v in state.get("r_by_day", {}).items() if k >= since}
+        check_kill_switch(state, t)
         analyze = poll_ok and not state["paused"] and not blocked_time(t)
         failed = not poll_ok
         needs_scan = analyze and any(not eligibility(state, s, t) for s in SYMBOLS)
@@ -2153,7 +2365,8 @@ def run_once():
                 save_state(state)
                 return 1
             update_open_signals(ex, state, t)
-            if analyze:
+            check_kill_switch(state, t)
+            if analyze and not state["paused"]:
                 failed = scan(ex, state, t)
         if not analyze:
             print("Новые сигналы пропущены · пауза, временной фильтр или сбой getUpdates")
@@ -2174,7 +2387,7 @@ def demo_frames(t):
     def make(idx):
         x = np.arange(len(idx), dtype=float)
         close = 100 + np.sin(x * 0.21) + 0.25 * np.cos(x * 0.51)
-        op = np.roll(close, 1)  # wrap open[0] = close[-1] — артефакт демо, безвреден
+        op = np.roll(close, 1)
         return pd.DataFrame(
             dict(
                 ts=[int(z.timestamp() * 1000) for z in idx],
@@ -2225,6 +2438,9 @@ def demo():
     row = evaluate(c, {"action": "wait", "strategy": "wait", "score": 0})
     if row["status"] != "WAIT":
         raise RuntimeError("Проверка WAIT не прошла")
+    _rb, _rs = rule_score(c, "buy"), rule_score(c, "sell")
+    if not (0 <= _rb <= 100 and 0 <= _rs <= 100):
+        raise RuntimeError("Проверка rule_score не прошла")
     example = dict(
         symbol="DEMOUSDT",
         action="buy",
@@ -2246,7 +2462,7 @@ def demo():
     if result.get("net_r") is None or result["net_r"] >= result["gross_r"]:
         raise RuntimeError("Проверка net_r не прошла")
     print(
-        "Офлайн-проверка пройдена. Искусственные свечи, 8 таймфреймов, CycleSync-уровни, LTF, WAIT, "
+        "Офлайн-проверка пройдена. Искусственные свечи, 8 таймфреймов, CycleSync-уровни, LTF, rule_score, WAIT, "
         "вход → TP1 → безубыток остатка, net_r < gross_r."
     )
     print("Нет сетевых запросов и записи состояния. Справка по запуску — --help.")
@@ -2280,7 +2496,6 @@ def check_market():
 
 
 def doctor():
-    """Диагностика настроек и состояния без сетевых запросов."""
     print("=== Настройки ===")
     print(f"DATA_DIR          : {DATA}")
     print(f"SYMBOLS ({len(SYMBOLS)})     : {', '.join(SYMBOLS)}")
@@ -2305,6 +2520,14 @@ def doctor():
         f"CYCLE_MIN_SWEEP_ATR={CYCLE_MIN_SWEEP_ATR} CYCLE_MIN_SWEEP_VOL={CYCLE_MIN_SWEEP_VOL} "
         f"CYCLE_FAKE_BOS_PENALTY={CYCLE_FAKE_BOS_PENALTY}"
     )
+    print(f"KILL_CONSECUTIVE_STOPS={KILL_CONSECUTIVE_STOPS} KILL_WEEK_NET_R={KILL_WEEK_NET_R}")
+    print(f"FUNDING_HOURS_UTC={sorted(FUNDING_HOURS_UTC)} FUNDING_WINDOW_MIN={FUNDING_WINDOW_MIN}")
+    print(f"BTC_CASCADE_PCT={BTC_CASCADE_PCT}")
+    print(
+        f"MIN_24H_QUOTE_VOLUME={MIN_24H_QUOTE_VOLUME} MAX_SPREAD_PCT={MAX_SPREAD_PCT} "
+        f"MIN_DEPTH_MULT={MIN_DEPTH_MULT}"
+    )
+    print(f"STOP_JITTER_ATR={STOP_JITTER_ATR} RULE_SKIP_BELOW={RULE_SKIP_BELOW} FALLBACK_RULE={FALLBACK_RULE}")
     print(f"QUIET_HOURS_UTC={sorted(QUIET_HOURS_UTC)} BLOCK_WEEKENDS={BLOCK_WEEKENDS}")
     print(f"NEWS_BLACKOUT_UTC={NEWS_BLACKOUT_UTC}")
     print(f"NEWS_BEFORE_MIN={NEWS_BEFORE_MIN} NEWS_AFTER_MIN={NEWS_AFTER_MIN}")
@@ -2323,6 +2546,10 @@ def doctor():
         state = load_state()
         print(f"last_run_utc={state['last_run_utc']}")
         print(f"paused={state['paused']} consecutive_failures={state['consecutive_failures']}")
+        print(
+            f"consecutive_stops={state.get('consecutive_stops', 0)} "
+            f"kill_switch_reason={state.get('kill_switch_reason')}"
+        )
         print(f"open_signals={list(state['open_signals'].keys())}")
         print(
             f"daily_counts(сегодня)={state['daily_counts'].get(utcnow().date().isoformat(), 0)}"
