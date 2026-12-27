@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Сигналы MEXC USDT perpetual. Без ордеров. По умолчанию автономная демонстрация."""
+"""Сигналы Bybit USDT perpetual. Без ордеров. По умолчанию автономная демонстрация."""
 
 import argparse
 import csv
@@ -52,7 +52,13 @@ def canonical(s):
     return s
 
 
-SYMBOLS = list(dict.fromkeys(canonical(s) for s in values("SYMBOLS", DEFAULT_SYMBOLS)))
+try:
+    SYMBOLS = list(dict.fromkeys(canonical(s) for s in values("SYMBOLS", DEFAULT_SYMBOLS)))
+    SYMBOLS_ERROR = None
+except ValueError as exc:
+    SYMBOLS = []
+    SYMBOLS_ERROR = str(exc)
+
 COOLDOWN_MIN = int(os.getenv("COOLDOWN_MIN", "240"))
 COOLDOWN_AFTER_STOP_MIN = int(os.getenv("COOLDOWN_AFTER_STOP_MIN", str(COOLDOWN_MIN * 2)))
 MIN_SCORE = int(os.getenv("MIN_SCORE", "70"))
@@ -176,6 +182,8 @@ def blocked_time(t):
 
 
 def validate_settings():
+    if SYMBOLS_ERROR:
+        raise ValueError("SYMBOLS: " + SYMBOLS_ERROR)
     if not SYMBOLS or not (TOKEN and CHAT and API_KEY and LLM_MODEL):
         raise ValueError("Для --run укажите TG_BOT_TOKEN, TG_CHAT_ID, LLM_API_KEY, SYMBOLS и модель.")
     if not re.fullmatch(r"-?\d+", CHAT) or (CHAT.startswith("-") and not ADMIN.isdigit()):
@@ -402,7 +410,13 @@ def retry(fn, *args, **kwargs):
 
 
 def exchange():
-    ex = ccxt.mexc({"options": {"defaultType": "swap"}, "enableRateLimit": True, "timeout": 15000})
+    ex = ccxt.bybit(
+        {
+            "options": {"defaultType": "swap", "defaultSubType": "linear"},
+            "enableRateLimit": True,
+            "timeout": 15000,
+        }
+    )
     retry(ex.load_markets)
     return ex
 
@@ -445,9 +459,10 @@ def clean_bars(raw, tf, asof_ms):
 
 
 def fetch(ex, sym, tf, limit, asof_ms):
-    raw = retry(
-        ex.fetch_ohlcv, market(ex, sym), timeframe=tf, limit=limit + 2, params={"until": asof_ms}
-    )
+    tf_ms = ccxt.Exchange.parse_timeframe(tf) * 1000
+    want = max(1, min(limit + 2, 1000))
+    since = max(0, asof_ms - tf_ms * want)
+    raw = retry(ex.fetch_ohlcv, market(ex, sym), timeframe=tf, since=since, limit=want)
     return clean_bars(raw, tf, asof_ms).tail(limit).reset_index(drop=True)
 
 
@@ -948,12 +963,37 @@ def number(x):
 def derivatives(ex, state, sym, ts):
     name = market(ex, sym)
     info = optional("Тикер " + sym, lambda: ex.fetch_ticker(name)["info"], {})
-    oi = optional("OI " + sym, lambda: number(info["holdVol"]))
-    if oi is None and ex.has.get("fetchOpenInterest"):
-        oi = optional("OI " + sym, lambda: number(ex.fetch_open_interest(name)["openInterestAmount"]))
-    funding = optional("Funding " + sym, lambda: number(info["fundingRate"]))
-    if funding is None:
-        funding = optional("Funding " + sym, lambda: number(ex.fetch_funding_rate(name)["fundingRate"]))
+
+    def oi_from_interest():
+        data = ex.fetch_open_interest(name)
+        for key in ("openInterestAmount", "openInterest"):
+            value = data.get(key)
+            if value is not None:
+                return number(value)
+        return None
+
+    oi = None
+    if ex.has.get("fetchOpenInterest"):
+        oi = optional("OI " + sym, oi_from_interest)
+    if oi is None:
+        for key in ("openInterest", "holdVol", "openInterestValue"):
+            value = info.get(key)
+            if value is None:
+                continue
+            try:
+                oi = number(value)
+                break
+            except (TypeError, ValueError):
+                continue
+
+    funding = None
+    if ex.has.get("fetchFundingRate"):
+        funding = optional(
+            "Funding " + sym,
+            lambda: number(ex.fetch_funding_rate(name)["fundingRate"]),
+        )
+    if funding is None and info.get("fundingRate") is not None:
+        funding = optional("Funding " + sym, lambda: number(info["fundingRate"]))
 
     def rates():
         rows = ex.fetch_funding_rate_history(name, limit=50)
@@ -1849,8 +1889,7 @@ def update_open_signals(ex, state, t):
                     market(ex, sym),
                     timeframe="1m",
                     since=start * 1000,
-                    limit=901,
-                    params={"end": until - 1},
+                    limit=min((until - start) // 60 + 1, 1000),
                 )
                 bars = clean_bars(raw, "1m", until * 1000)
                 result, notes = advance(s, bars)
@@ -2109,7 +2148,7 @@ def messages(row, c):
         f"экстремум {c['funding_extreme']}",
         f"Изменение OI (%) 30м {fmt(c['oi_change_30m_pct'])} / 1ч {fmt(c['oi_change_1h_pct'])}",
         f"RS к BTC (п.п.) 1ч {fmt(c.get('rs_1h'))} / 4ч {fmt(c.get('rs_4h'))}",
-        f"BTC {c['btc_regime']} · F&G {c['fear_greed'] or '—'} · "
+        f"BTC {c['btc_regime']} · F&G {fmt((c['fear_greed'] or {}).get('value'))} · "
         f"доминация {fmt(c['btc_dominance'])} · корр. {fmt(c['btc_corr_15m'])}",
         f"Открытие дня {fmt(c['daily_open'])} / недели {fmt(c['weekly_open'])} · Fib {c['fib_near']}",
         f"Оценка {row['raw_score']} − {row['penalty']} = {row['score']} · {c['oi_funding_eval']['summary']}",
@@ -2144,7 +2183,7 @@ def liquidity_gate(ex, sym, notional):
         qv = t.get("quoteVolume")
         if qv is not None and qv < MIN_24H_QUOTE_VOLUME:
             return "BLOCKED_VOLUME_24H"
-        ob = ex.fetch_order_book(name, 20)
+        ob = ex.fetch_order_book(name, 50)
         bids, asks = ob.get("bids") or [], ob.get("asks") or []
         if not bids or not asks:
             return "BLOCKED_ORDERBOOK"
@@ -2359,7 +2398,7 @@ def run_once():
             try:
                 ex = exchange()
             except Exception as exc:
-                print("Ошибка загрузки MEXC", type(exc).__name__)
+                print("Ошибка загрузки Bybit", type(exc).__name__)
                 record_failure(state, True)
                 state["last_run_utc"] = utcnow().isoformat()
                 save_state(state)
@@ -2470,6 +2509,9 @@ def demo():
 
 
 def check_market():
+    if SYMBOLS_ERROR:
+        print("SYMBOLS:", SYMBOLS_ERROR)
+        return 1
     ex = exchange()
     failed = False
     for sym in dict.fromkeys(["BTCUSDT", *SYMBOLS]):
@@ -2499,6 +2541,8 @@ def doctor():
     print("=== Настройки ===")
     print(f"DATA_DIR          : {DATA}")
     print(f"SYMBOLS ({len(SYMBOLS)})     : {', '.join(SYMBOLS)}")
+    if SYMBOLS_ERROR:
+        print(f"SYMBOLS_ERROR     : {SYMBOLS_ERROR}")
     print(f"LLM_URL           : {LLM_URL}")
     print(f"LLM_MODEL         : {LLM_MODEL}")
     tag = " (= основная, strong отключён)" if LLM_MODEL_STRONG == LLM_MODEL else ""
@@ -2571,7 +2615,7 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--demo", action="store_true", help="локальная проверка без ключей и сети")
     group.add_argument(
-        "--check-market", action="store_true", help="проверить публичные данные MEXC без Telegram и LLM"
+        "--check-market", action="store_true", help="проверить публичные данные Bybit без Telegram и LLM"
     )
     group.add_argument(
         "--run", action="store_true", help="один рабочий цикл, с запросами к API и отправкой в Telegram"
