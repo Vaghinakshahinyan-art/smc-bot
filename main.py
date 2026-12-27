@@ -67,6 +67,9 @@ NEAR_ALERT_MIN_GAP = int(os.getenv("NEAR_ALERT_MIN_GAP", "120"))
 NEAR_ALERT_MARGIN = int(os.getenv("NEAR_ALERT_MARGIN", "5"))
 FEE_PCT_PER_SIDE = float(os.getenv("FEE_PCT_PER_SIDE", "0.02"))
 SLIPPAGE_PCT = float(os.getenv("SLIPPAGE_PCT", "0.05"))
+CYCLE_MIN_SWEEP_ATR = float(os.getenv("CYCLE_MIN_SWEEP_ATR", "0.25"))
+CYCLE_MIN_SWEEP_VOL = float(os.getenv("CYCLE_MIN_SWEEP_VOL", "0.8"))
+CYCLE_FAKE_BOS_PENALTY = int(os.getenv("CYCLE_FAKE_BOS_PENALTY", "5"))
 TF = ("1M", "1w", "1d", "12h", "6h", "4h", "1h")
 COLUMNS = ["ts", "open", "high", "low", "close", "volume"]
 STRATEGIES = {"SMC", "TrendPullback", "Breakout", "CycleSync"}
@@ -139,6 +142,9 @@ def validate_settings():
         and 0 <= MAX_CANDIDATE_CORR <= 1
         and FEE_PCT_PER_SIDE >= 0
         and SLIPPAGE_PCT >= 0
+        and CYCLE_MIN_SWEEP_ATR >= 0
+        and CYCLE_MIN_SWEEP_VOL >= 0
+        and CYCLE_FAKE_BOS_PENALTY >= 0
         and 0 <= HEARTBEAT_HOUR_UTC < 24
         and QUIET_HOURS_UTC <= set(range(24))
         and 0 < LEVERAGE
@@ -749,20 +755,29 @@ def detect_inducement(df15, df1h, price, atr_val):
 
 
 def check_displacement(df15, df1h, atr15):
-    out = {"bull": False, "bear": False, "body_atr": 0.0, "vol_ratio": 0.0}
+    """Импульс на 15m и/или 1h. При противоречии ТФ — ни одна сторона не подтверждена."""
+    out = {"bull": False, "bear": False, "body_atr": 0.0, "vol_ratio": 0.0, "source": None}
+    d15 = None
     for i in (-1, -2, -3):
         row = df15.iloc[i]
         avg = float(df15.iloc[:i].volume.tail(20).mean())
         vol = float(row.volume) / avg if avg > 0 else 0
         body = float(row.close - row.open)
         if atr15 > 0 and abs(body) >= 1.2 * atr15 and vol >= 1.3:
-            out["bull" if body > 0 else "bear"] = True
+            d15 = "bull" if body > 0 else "bear"
             out.update(body_atr=round(abs(body) / atr15, 2), vol_ratio=round(vol, 2))
             break
+    d1h = None
     avg = float((df1h.high - df1h.low).tail(14).mean())
     body = float(df1h.close.iloc[-1] - df1h.open.iloc[-1])
     if avg > 0 and abs(body) >= 1.2 * avg:
-        out["bull" if body > 0 else "bear"] = True
+        d1h = "bull" if body > 0 else "bear"
+    if d15 and d1h and d15 != d1h:
+        return out
+    side = d15 or d1h
+    if side:
+        out[side] = True
+        out["source"] = "15m" if d15 else "1h"
     return out
 
 
@@ -1039,11 +1054,8 @@ def build_context(sym, t, dfs, deriv, shared):
         fear_greed=shared["fear_greed"],
         btc_dominance=shared["btc_dominance"],
         session=sess,
-        is_prime_session=sess == "prime",
         daily_open=daily,
         weekly_open=weekly,
-        near_daily_open=daily is not None and abs(price - daily) <= max(1.5 * atr, 0.015 * price),
-        near_weekly_open=weekly is not None and abs(price - weekly) <= max(2 * atr, 0.02 * price),
         fib_zone_1h=zone,
         fib_near=bool(zone and zone[0] - atr <= price <= zone[1] + atr),
         volume_profile_1h=volume_profile(h),
@@ -1051,6 +1063,7 @@ def build_context(sym, t, dfs, deriv, shared):
         breakout_retest=breakout_retest(a, atr),
         inducement=detect_inducement(a, h, price, atr),
         displacement=check_displacement(a, h, atr),
+        ltf_confirm=ltf_confirm(a, h),
         oi_funding_eval=evaluate_oi_funding(price, h, oi30, oi60, funding, pctl, extreme),
         cycle_sync=build_cycle_sync(dfs),
         smc_flags=flags,
@@ -1067,7 +1080,7 @@ def build_context(sym, t, dfs, deriv, shared):
 def ask_model(c, model_name=None):
     _m = model_name or LLM_MODEL
     rules = f"""Ты аналитик swing/intraday на горизонте от часа до нескольких дней. Скальпинг исключён.
-Четыре стратегии: SMC, TrendPullback, Breakout, CycleSync. SMC требует sweep + BOS/CHoCH + FVG или OB, флаг smc_bull_ready для buy, smc_bear_ready для sell. CycleSync: проверь cycle_sync по ключам 4h_model, 6h_model, 12h_model, 1d_model — поле bull или bear = true (3-свечная модель: 2-я свеча сняла экстремум 1-й и закрылась внутри неё, 3-я подтвердила) и на этом же таймфрейме body_ratio >= 0.6. Для buy нужен bull=true хотя бы на одном из 4h/6h/12h/1d; для sell — bear=true. Учитывай tail_ratio <= 0.2; fake_bos — предупреждение против входа.
+Четыре стратегии: SMC, TrendPullback, Breakout, CycleSync. SMC требует sweep + BOS/CHoCH + FVG или OB, флаг smc_bull_ready для buy, smc_bear_ready для sell. CycleSync: триггер — трёхсвечная модель (2-я свеча сняла экстремум 1-й и закрылась внутри неё, 3-я подтвердила) и body_ratio >= 0.6 на 4h или 6h. Нужна синхронизация со старшим ТФ: bias_12h или bias_1d в сторону сделки либо 12h_model/1d_model. Уровни бери из cycle_sync.4h_levels или 6h_levels: entry около mid_c3 или c3.close, stop за c2.low/high ± 0.2·atr, tp1 >= entry + 2·dist. Глубина свипа >= 0.25·atr, объём c2 >= 0.8 среднего. Учитывай ltf_confirm 15m: body_dir, micro_bos, vol_ok, ema_ok. tail_ratio <= 0.2; fake_bos на триггерном ТФ снижает score на 5 (учитывается программой).
 При score < 85 для SMC обязателен displacement по направлению и запрещён unswept inducement по направлению.
 TrendPullback требует тренда 1D/4H, отката к EMA20/50 на 1H или 15m и разворота. Исключи ranging.
 Breakout требует пробоя 1H/15m, объёма 15m > 1.5 и удержания уровня. При score < 90 нужен ретест. Исключи ranging.
@@ -1176,6 +1189,30 @@ def detect_fake_bos(df):
     return out
 
 
+def cycle_levels(df):
+    if len(df) < 22:
+        return {}
+    try:
+        c1, c2, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
+        a = float(atr_series(df).iloc[-1])
+        v_avg = float(df["volume"].iloc[-22:-2].mean())
+        return {
+            "c1": {"low": float(c1["low"]), "high": float(c1["high"]), "close": float(c1["close"])},
+            "c2": {"low": float(c2["low"]), "high": float(c2["high"]), "close": float(c2["close"])},
+            "c3": {"low": float(c3["low"]), "high": float(c3["high"]), "close": float(c3["close"])},
+            "mid_c2": round((float(c2["high"]) + float(c2["low"])) / 2, 8),
+            "mid_c3": round((float(c3["high"]) + float(c3["low"])) / 2, 8),
+            "range_c3": round(float(c3["high"]) - float(c3["low"]), 8),
+            "atr": round(a, 8),
+            "bull_sweep_depth_atr": round((float(c1["low"]) - float(c2["low"])) / a, 2) if a > 0 else None,
+            "bear_sweep_depth_atr": round((float(c2["high"]) - float(c1["high"])) / a, 2) if a > 0 else None,
+            "vol_ratio_c2": round(float(c2["volume"]) / v_avg, 2) if v_avg > 0 else None,
+            "vol_ratio_c3": round(float(c3["volume"]) / v_avg, 2) if v_avg > 0 else None,
+        }
+    except Exception:
+        return {}
+
+
 def build_cycle_sync(dfs):
     res = {}
     for tf in ("4h", "6h", "12h", "1d"):
@@ -1185,7 +1222,37 @@ def build_cycle_sync(dfs):
         res[tf + "_model"] = three_candle_model(df)
         res[tf + "_candle"] = candle_metrics(df)
         res[tf + "_fake_bos"] = detect_fake_bos(df)
+        res[tf + "_levels"] = cycle_levels(df)
     return res
+
+
+def ltf_confirm(df15, df1h):
+    """Подтверждение направления на младших ТФ (15m/1h)."""
+    out = {}
+    for side, d in (("bull", 1), ("bear", -1)):
+        flags = {"body_dir": False, "micro_bos": False, "vol_ok": False, "ema_ok": False, "score": 0}
+        try:
+            c1, c2 = df15.iloc[-1], df15.iloc[-2]
+            close = float(c1["close"])
+            op = float(c1["open"])
+            body_dir = d * (close - op) > 0
+            micro_bos = d * (close - (float(c2["high"]) if d == 1 else float(c2["low"]))) > 0
+            avg20 = float(df15["volume"].iloc[-21:-1].mean())
+            vol_ok = avg20 > 0 and float(c1["volume"]) / avg20 >= 1.2
+            e20h = float(df1h["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+            ema_ok = d * (close - e20h) > 0
+            ok = {
+                "body_dir": bool(body_dir),
+                "micro_bos": bool(micro_bos),
+                "vol_ok": bool(vol_ok),
+                "ema_ok": bool(ema_ok),
+            }
+            ok["score"] = sum(int(v) for v in ok.values())
+            flags = ok
+        except Exception:
+            pass
+        out[side] = flags
+    return out
 
 
 def evaluate(c, signal):
@@ -1198,6 +1265,18 @@ def evaluate(c, signal):
         raise ValueError("Неверные action или score")
     oi = c["oi_funding_eval"]
     penalty = oi.get("penalty_" + action, 0)
+    if action in ("buy", "sell") and isinstance(strategy, str) and strategy == "CycleSync":
+        cy0 = c.get("cycle_sync", {})
+        side0 = "bull" if action == "buy" else "bear"
+        fb_key = "upside" if action == "buy" else "downside"
+        for tf in ("4h", "6h"):
+            if (
+                cy0.get(tf + "_model", {}).get(side0)
+                and cy0.get(tf + "_candle", {}).get("body_ratio", 0) >= 0.6
+                and cy0.get(tf + "_fake_bos", {}).get(fb_key)
+            ):
+                penalty += CYCLE_FAKE_BOS_PENALTY
+                break
     score = max(0, int(raw) - penalty)
     flags = c["smc_flags"]
     row = dict(
@@ -1283,17 +1362,49 @@ def evaluate(c, signal):
 
     if strategy == "CycleSync":
         cy = c.get("cycle_sync", {})
-        tfs = ("4h", "6h", "12h", "1d")
-        ok_combo = any(
-            cy.get(tf + "_model", {}).get(side)
+        trigger_tfs = [
+            tf
+            for tf in ("4h", "6h")
+            if cy.get(tf + "_model", {}).get(side)
             and cy.get(tf + "_candle", {}).get("body_ratio", 0) >= 0.6
-            for tf in tfs
-        )
-        if not ok_combo:
-            ok_model = any(cy.get(tf + "_model", {}).get(side) for tf in tfs)
+        ]
+        if not trigger_tfs:
+            ok_model = any(cy.get(tf + "_model", {}).get(side) for tf in ("4h", "6h", "12h", "1d"))
             return result(
-                "BLOCKED_CYCLESYNC_WEAK_BODY" if ok_model else "BLOCKED_CYCLESYNC_NO_MODEL"
+                "BLOCKED_CYCLESYNC_NO_TRIGGER" if ok_model else "BLOCKED_CYCLESYNC_NO_MODEL"
             )
+        sync_ok = (
+            c["bias_12h"] == side + "ish"
+            or c["bias_1d"] == side + "ish"
+            or cy.get("12h_model", {}).get(side)
+            or cy.get("1d_model", {}).get(side)
+        )
+        if score < 85 and not sync_ok:
+            return result("BLOCKED_CYCLESYNC_NO_SYNC")
+        lv = {}
+        for tf in trigger_tfs:
+            if cy.get(tf + "_levels"):
+                lv = cy[tf + "_levels"]
+                break
+        if lv:
+            depth_key = "bull_sweep_depth_atr" if side == "bull" else "bear_sweep_depth_atr"
+            depth = lv.get(depth_key)
+            if score < 85 and (depth is None or depth < CYCLE_MIN_SWEEP_ATR):
+                return result("BLOCKED_CYCLESYNC_SHALLOW_SWEEP")
+            vc2 = lv.get("vol_ratio_c2")
+            if score < 85 and vc2 is not None and vc2 < CYCLE_MIN_SWEEP_VOL:
+                return result("BLOCKED_CYCLESYNC_WEAK_SWEEP_VOL")
+            c3_key = "high" if d == 1 else "low"
+            c3_level = lv.get("c3", {}).get(c3_key)
+            atr_lv = lv.get("atr") or 0
+            if c3_level is not None and atr_lv > 0 and d * (entry - c3_level) > 0.5 * atr_lv:
+                return result("BLOCKED_CYCLESYNC_LATE")
+        if score < 85:
+            lt = c.get("ltf_confirm", {}).get(side, {})
+            if not lt.get("body_dir", False) and c.get("displacement", {}).get(opp, False):
+                return result("BLOCKED_CYCLESYNC_15M_AGAINST")
+            if lt.get("score", 0) < 2:
+                return result("BLOCKED_CYCLESYNC_NO_LTF")
     if strategy == "SMC" and not flags["smc_" + side + "_ready"]:
         return result("BLOCKED_SMC_MISSING_" + side.upper())
     if strategy == "Breakout":
@@ -1589,7 +1700,9 @@ def stats_text(state):
         f"TP1 в завершённых {st['tp1_hits']}, TP2 {st['tp2_hits']}, сумма {st['gross_r']:+.2f}R gross / {st.get('net_r', 0.0):+.2f}R net",
     ]
     for k, v in st["by_strategy"].items():
-        lines.append(f"{k} · W {v['wins']} / L {v['losses']} / {v['gross_r']:+.2f}R gross / {v.get('net_r', 0.0):+.2f}R net")
+        lines.append(
+            f"{k} · W {v['wins']} / L {v['losses']} / {v['gross_r']:+.2f}R gross / {v.get('net_r', 0.0):+.2f}R net"
+        )
     return "\n".join(lines)
 
 
@@ -1614,6 +1727,7 @@ def blocks_text():
     except Exception:
         return "Не удалось прочитать журнал."
     from collections import Counter
+
     top = Counter((r.get("status") or "?").strip() for r in rows).most_common(15)
     lines = ["Статусы последних 500 строк signals_log.csv:"]
     lines.extend(f"{status}: {cnt}" for status, cnt in top)
@@ -1686,6 +1800,7 @@ def messages(row, c):
     )
     vp = c["volume_profile_1h"] or {}
     flags = c["smc_flags"]
+    lt = c.get("ltf_confirm", {}).get(side, {})
     extra = [
         row["symbol"] + " · " + c["asof_utc"],
         " | ".join(f"{tf} {c['bias_' + tf]}" for tf in TF),
@@ -1707,6 +1822,8 @@ def messages(row, c):
             )
             for tf in ("4h", "6h", "12h", "1d")
         ),
+        f"LTF-подтверждение 15m {side}: {lt.get('score', 0)}/4 "
+        f"(body {lt.get('body_dir')}, bos {lt.get('micro_bos')}, vol {lt.get('vol_ok')}, ema {lt.get('ema_ok')})",
         f"EQH {flags['eqh_swept']} · EQL {flags['eql_swept']} · ретест {c['breakout_retest'][side]}",
         f"IDM unswept {c['inducement'][side + '_unswept']} · импульс {c['displacement'][side]} · сдвиг SL {row['stop_adjusted']}",
         f"ATR {fmt(c['atr_15m'])} · мин. стоп {fmt(c['min_stop_dist'])} · {c['volatility_state']}",
@@ -1948,6 +2065,8 @@ def demo():
         dict(btc_regime="neutral", btc_ret=None, fear_greed=None, btc_dominance=None),
     )
     json.dumps(c, allow_nan=False)
+    if "4h_levels" not in c.get("cycle_sync", {}) or "bull" not in c.get("ltf_confirm", {}):
+        raise RuntimeError("Проверка CycleSync/ltf не прошла")
     row = evaluate(c, {"action": "wait", "strategy": "wait", "score": 0})
     if row["status"] != "WAIT":
         raise RuntimeError("Проверка WAIT не прошла")
@@ -1970,7 +2089,7 @@ def demo():
     if not result or result["result"] != "BE_AFTER_TP1" or result["gross_r"] != 1.0:
         raise RuntimeError("Проверка частичного выхода не прошла")
     print(
-        "Офлайн-проверка пройдена. Искусственные свечи, 8 таймфреймов, WAIT, вход → TP1 → безубыток остатка."
+        "Офлайн-проверка пройдена. Искусственные свечи, 8 таймфреймов, CycleSync-уровни, LTF, WAIT, вход → TP1 → безубыток остатка."
     )
     print("Нет сетевых запросов и записи состояния. Справка по запуску — --help.")
     return 0
