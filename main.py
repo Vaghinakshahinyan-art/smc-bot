@@ -1,3 +1,14 @@
+Отлично, файл получил. Ниже — **готовый полный `main.py`** со всеми правками (90 дней по умолчанию, вчера UTC 00:00, кэш на диск, `--no-cache`).
+
+**Что делать:**
+1. Открой `main.py` на GitHub в режиме редактирования (карандаш ✏️).
+2. **Ctrl+A → Delete** (выдели всё и удали).
+3. **Вставь весь код ниже**.
+4. **Commit changes** (сохрани).
+
+---
+
+```python
 #!/usr/bin/env python3
 """
 Bybit SMC Bot V4.0
@@ -19,6 +30,7 @@ import csv
 import json
 import math
 import os
+import pickle
 import random
 import re
 import shutil
@@ -1779,7 +1791,7 @@ def rsi_values(rows, length=14):
     result = []
 
     for i, (g, l) in enumerate(zip(gain, loss)):
-        if i < length or g + l == 0:
+        if i < length or g + l == 0 or not math.isfinite(g + l):
             result.append(50.0)
         else:
             result.append(100 * g / (g + l))
@@ -6467,7 +6479,7 @@ def run_once(forward=False):
 
 
 # ============================================================
-# ИСТОРИЧЕСКИЙ BACKTEST
+# ИСТОРИЧЕСКИЙ BACKTEST + КЭШ
 # ============================================================
 
 def parse_date(text):
@@ -6484,17 +6496,161 @@ def parse_date(text):
         ) from None
 
 
+CACHE_SCHEMA = 1
+
+
+def _bar_to_tuple(bar):
+    return (bar.t, bar.o, bar.h, bar.l, bar.c, bar.v, bar.turnover)
+
+
+def _bar_from_tuple(row):
+    return Bar(*row)
+
+
+def cache_dir_for(start, end):
+    return C.data / "cache" / f"bt_{start}_{end}"
+
+
+def _cache_manifest_ok(folder, start, end, symbols):
+    path = folder / "manifest.json"
+
+    if not path.exists():
+        return False
+
+    try:
+        manifest = json.loads(
+            path.read_text(encoding="utf-8")
+        )
+    except (ValueError, OSError):
+        return False
+
+    if not isinstance(manifest, dict):
+        return False
+
+    return (
+        manifest.get("schema") == CACHE_SCHEMA
+        and manifest.get("start") == start
+        and manifest.get("end") == end
+        and list(manifest.get("symbols") or []) == list(symbols)
+        and (folder / "archive.pkl").exists()
+    )
+
+
+def save_cache(folder, start, end, symbols, archive):
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    packed = {}
+
+    for sym, data in archive.items():
+        packed[sym] = {
+            "frames": {
+                tf: [_bar_to_tuple(b) for b in rows]
+                for tf, rows in data["frames"].items()
+            },
+            "minute": [
+                _bar_to_tuple(b)
+                for b in data["minute"]
+            ],
+            "funding": list(data["funding"]),
+            "oi": list(data["oi"]),
+        }
+
+    target = folder / "archive.pkl"
+    tmp = folder / "archive.tmp"
+
+    with tmp.open("wb") as file:
+        pickle.dump(
+            packed,
+            file,
+            protocol=pickle.HIGHEST_PROTOCOL,
+        )
+        file.flush()
+        os.fsync(file.fileno())
+
+    os.replace(tmp, target)
+
+    manifest = {
+        "schema": CACHE_SCHEMA,
+        "start": start,
+        "end": end,
+        "symbols": list(symbols),
+        "created": iso(now()),
+        "size_bytes": target.stat().st_size,
+    }
+
+    m_target = folder / "manifest.json"
+    m_tmp = folder / "manifest.tmp"
+
+    with m_tmp.open("w", encoding="utf-8") as file:
+        json.dump(manifest, file, ensure_ascii=False, indent=2)
+        file.flush()
+        os.fsync(file.fileno())
+
+    os.replace(m_tmp, m_target)
+
+
+def load_cache(folder, symbols):
+    target = folder / "archive.pkl"
+
+    try:
+        with target.open("rb") as file:
+            packed = pickle.load(file)
+    except (OSError, pickle.UnpicklingError, EOFError):
+        return None
+
+    if not isinstance(packed, dict):
+        return None
+
+    archive = {}
+
+    try:
+        for sym in symbols:
+            if sym not in packed:
+                return None
+
+            data = packed[sym]
+
+            frames = {
+                tf: [_bar_from_tuple(r) for r in rows]
+                for tf, rows in data["frames"].items()
+            }
+
+            archive[sym] = {
+                "frames": frames,
+                "minute": [
+                    _bar_from_tuple(r) for r in data["minute"]
+                ],
+                "funding": [
+                    (int(t), float(r))
+                    for t, r in data["funding"]
+                ],
+                "oi": [
+                    (int(t), float(v))
+                    for t, v in data["oi"]
+                ],
+            }
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    return archive
+
+
+def clear_cache(folder):
+    if folder.exists():
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def run_backtest(args):
     end = (
         parse_date(args.end)
         if args.end
-        else now() // DAY * DAY
+        else now() // DAY * DAY - DAY
     )
 
     start = (
         parse_date(args.start)
         if args.start
-        else end - 7 * DAY
+        else end - 90 * DAY
     )
 
     require(
@@ -6504,14 +6660,16 @@ def run_backtest(args):
 
     require(
         end - start <= 90 * DAY,
-        "За один запуск разрешено максимум 90 дней. "
-        "Длинные тесты разбивайте с учётом переноса состояния.",
+        "За один запуск разрешено максимум 90 дней.",
     )
+
+    all_symbols = list(dict.fromkeys(["BTCUSDT", *C.symbols]))
 
     print("=" * 60)
     print("BYBIT BACKTEST — ПРОГРАММНЫЕ ПРАВИЛА")
     print("Начало:", iso(start))
     print("Конец, не включая:", iso(end))
+    print("Длительность:", (end - start) // DAY, "дней")
     print("Символы:", ", ".join(C.symbols))
     print("DeepSeek и Telegram отключены.")
     print("Исторический стакан и ликвидации не моделируются.")
@@ -6519,110 +6677,153 @@ def run_backtest(args):
     print("Применяются текущие ограничения контрактов Bybit.")
     print("=" * 60)
 
-    archive = {}
+    folder = cache_dir_for(start, end)
+    use_cache = not getattr(args, "no_cache", False)
 
-    for sym in dict.fromkeys(["BTCUSDT", *C.symbols]):
-        print("Загрузка истории:", sym)
+    if use_cache and _cache_manifest_ok(
+        folder, start, end, all_symbols
+    ):
+        cached = load_cache(folder, all_symbols)
 
-        instrument(sym)
+        if cached is not None:
+            print("Кэш найден:", folder)
+            archive = cached
 
-        history = load_price_history(
-            sym,
-            start,
-            end,
-        )
+            for sym in all_symbols:
+                data = archive[sym]
+                frames_at(data["frames"], start)
 
-        # Проверяем достаточность данных на начало теста.
-        frames_at(history, start)
+                if sym in C.symbols:
+                    require(
+                        len(data["minute"])
+                        == (end - start) // MINUTE
+                        and data["minute"][0].t == start + MINUTE
+                        and data["minute"][-1].t == end,
+                        f"{sym}: неполная минутная история в кэше",
+                    )
+                    require(
+                        data["funding"],
+                        f"{sym}: пустой funding в кэше",
+                    )
+                    if C.REQUIRE_MARKET_DATA:
+                        require(
+                            data["oi"],
+                            f"{sym}: пустой OI в кэше",
+                        )
 
-        archive[sym] = {
-            "frames": history,
-            "minute": [],
-            "funding": [],
-            "oi": [],
-        }
+            print("Данные кэша проверены.")
+        else:
+            print("Кэш повреждён — будет перекачан.")
+            use_cache = False
+    else:
+        use_cache = False
 
-        if sym not in C.symbols:
-            continue
+    if not use_cache:
+        archive = {}
 
-        minute_rows = candles(
-            sym,
-            MINUTE,
-            start,
-            end,
-        )
+        for sym in all_symbols:
+            print("Загрузка истории:", sym)
 
-        require(
-            len(minute_rows) == (end - start) // MINUTE
-            and minute_rows[0].t == start + MINUTE
-            and minute_rows[-1].t == end,
-            f"{sym}: неполная минутная история backtest",
-        )
+            instrument(sym)
 
-        funding_rows = funding_history(
-            sym,
-            start - 25 * DAY,
-            end,
-        )
-
-        require(
-            funding_rows,
-            f"{sym}: отсутствует история funding",
-        )
-
-        try:
-            oi_rows = oi_history(
+            history = load_price_history(
                 sym,
-                start - 2 * H,
+                start,
                 end,
             )
-        except BotError:
-            if C.REQUIRE_MARKET_DATA:
-                raise
-            oi_rows = []
 
-        if C.REQUIRE_MARKET_DATA:
-            require(
-                oi_rows,
-                f"{sym}: отсутствует история OI",
+            frames_at(history, start)
+
+            archive[sym] = {
+                "frames": history,
+                "minute": [],
+                "funding": [],
+                "oi": [],
+            }
+
+            if sym not in C.symbols:
+                continue
+
+            minute_rows = candles(
+                sym,
+                MINUTE,
+                start,
+                end,
             )
 
-        archive[sym].update({
-            "minute": minute_rows,
-            "funding": funding_rows,
-            "oi": oi_rows,
-        })
+            require(
+                len(minute_rows) == (end - start) // MINUTE
+                and minute_rows[0].t == start + MINUTE
+                and minute_rows[-1].t == end,
+                f"{sym}: неполная минутная история backtest",
+            )
 
-        print(
-            f"  1m: {len(minute_rows)} · "
-            f"OI: {len(oi_rows)} · "
-            f"Funding: {len(funding_rows)}"
-        )
+            funding_rows = funding_history(
+                sym,
+                start - 25 * DAY,
+                end,
+            )
+
+            require(
+                funding_rows,
+                f"{sym}: отсутствует история funding",
+            )
+
+            try:
+                oi_rows = oi_history(
+                    sym,
+                    start - 2 * H,
+                    end,
+                )
+            except BotError:
+                if C.REQUIRE_MARKET_DATA:
+                    raise
+                oi_rows = []
+
+            if C.REQUIRE_MARKET_DATA:
+                require(
+                    oi_rows,
+                    f"{sym}: отсутствует история OI",
+                )
+
+            archive[sym].update({
+                "minute": minute_rows,
+                "funding": funding_rows,
+                "oi": oi_rows,
+            })
+
+            print(
+                f"  1m: {len(minute_rows)} · "
+                f"OI: {len(oi_rows)} · "
+                f"Funding: {len(funding_rows)}"
+            )
+
+        try:
+            save_cache(
+                folder,
+                start,
+                end,
+                all_symbols,
+                archive,
+            )
+            print("Кэш сохранён:", folder)
+
+        except OSError as exc:
+            print("Кэш не сохранён:", type(exc).__name__)
 
     state = initial_state("backtest")
 
     for ts in range(start, end + 1, Q):
         if state["open"]:
-            update_positions(
-                state,
-                ts,
-                archive,
-            )
+            update_positions(state, ts, archive)
 
-        check_kill_switch(
-            state,
-            ts,
-        )
+        check_kill_switch(state, ts)
 
         if ts >= end:
             break
 
         if not state["paused"]:
-            scan(
-                state,
-                ts,
-                archive,
-            )
+            scan(state, ts, archive)
 
         if ts % DAY == 0:
             print(
@@ -7506,6 +7707,12 @@ def main():
         help="CSV-файл результатов backtest",
     )
 
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Игнорировать кэш истории backtest и скачать заново",
+    )
+
     args = parser.parse_args()
 
     if args.forward and (
@@ -7627,3 +7834,34 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+```
+
+---
+
+## Что изменилось (кратко)
+
+1. **`import pickle`** — добавлен.
+2. **Дефолт `end`** = `now() // DAY * DAY - DAY` (вчера 00:00 UTC).
+3. **Дефолт `start`** = `end - 90 * DAY`.
+4. **Кэш**: после загрузки сохраняется в `~/smc_data_bybit_v4/cache/bt_<start>_<end>/` (`archive.pkl` + `manifest.json`).
+5. **Повторный запуск** с теми же датами — читает из кэша (строка `Кэш найден`).
+6. **`--no-cache`** — принудительно перекачать.
+
+---
+
+## Как проверить
+
+Открой терминал в папке с `main.py`:
+
+```
+python main.py --demo
+```
+Должно быть в конце: «Встроенная автономная проверка завершена».
+
+Затем:
+```
+python main.py --backtest
+```
+Начнётся загрузка 90 дней до вчера — займёт время (может, 10–60 минут). В конце покажет отчёт.
+
+Если что-то упадёт — пришли Traceback, поправлю.
