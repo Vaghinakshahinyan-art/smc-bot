@@ -195,6 +195,8 @@ STRATEGIES = {
     "Breakout",
     "CycleSync",
     "Sweep3Candle",
+    "SessionBreakout",
+    "Squeeze",
 }
 
 WEEKDAYS = {
@@ -3334,6 +3336,18 @@ def find_setups(c, frames):
         if not lt["body"] or lt["score"] < 2:
             reasons.append("WAIT_LTF")
             continue
+        # Sweep3Candle на 4h и 6h — один раз на направление, вход подтверждается на 5m
+        if lt["micro_bos"]:
+            for htf in ("4h", "6h"):
+                htf_rows = frames.get(htf, [])
+                sweep = liquidity_sweep_3candle(htf_rows, d)
+                if sweep:
+                    lt5 = c.get("ltf_5m", {}).get(action, {})
+                    if lt5.get("score", 0) >= 2 and lt5.get("body"):
+                        add("Sweep3Candle", htf, d, sweep["entry"], sweep["sl"], atr15 * 0.2, sweep)
+                    else:
+                        reasons.append("WAIT_LTF_5M_SWEEP")
+                    break
         for tf in ("15m", "1h"):
             rows = frames[tf]
             if lt["micro_bos"]:
@@ -3342,17 +3356,6 @@ def find_setups(c, frames):
                     add("SMC", tf, d, price, smc["anchor"], atr15 * 0.25, smc)
                 elif smc and not smc_4h_bias(frames, d):
                     reasons.append("SMC_4H_CONFLICT")
-                # Sweep3Candle на 4h и 6h — точка входа подтверждается на 5m
-                for htf in ("4h", "6h"):
-                    htf_rows = frames.get(htf, [])
-                    sweep = liquidity_sweep_3candle(htf_rows, d)
-                    if sweep:
-                        lt5 = c.get("ltf_5m", {}).get(action, {})
-                        if lt5.get("score", 0) >= 2 and lt5.get("body"):
-                            add("Sweep3Candle", htf, d, sweep["entry"], sweep["sl"], atr15 * 0.2, sweep)
-                        else:
-                            reasons.append("WAIT_LTF_5M_SWEEP")
-                        break
             # Адаптивный выбор стратегии по режиму рынка
             regime = c["regime"]
             trending = regime in (
@@ -3416,7 +3419,7 @@ def rule_score(c, setup):
     action = side_name(d)
     trends = c["bias"]
     score = 46
-    score += {"SMC": 15, "TrendPullback": 9, "Breakout": 11, "CycleSync": 13, "SessionBreakout": 10, "Squeeze": 12}[setup["strategy"]]
+    score += {"SMC": 15, "TrendPullback": 9, "Breakout": 11, "CycleSync": 13, "Sweep3Candle": 12, "SessionBreakout": 10, "Squeeze": 12}[setup["strategy"]]
     score += min(12, 2 * list(trends.values()).count(d))
     score += 7 if trends["4h"] == d else 0
     score += 5 if trends["1d"] == d else 0
@@ -3664,12 +3667,7 @@ def calculate_position(entry, stop, meta):
     gate(C.LEVERAGE <= meta["max_leverage"], "BLOCKED_LEVERAGE")
     costs = (C.FEE_PCT_PER_SIDE + C.SLIPPAGE_PCT) / 100
     estimated_loss_per_unit = distance + costs * (entry + stop)
-    base_risk = C.ACCOUNT_SIZE * C.RISK_PER_TRADE_PCT / 100
-    # Адаптивный риск: от 0.5% до 2% в зависимости от score
-    score = meta.get("score_hint", 75)
-    # score 60 → 0.5%, score 90+ → 2.0%
-    risk_pct = 0.5 + (min(max(score, 60), 90) - 60) / 30 * 1.5
-    risk_budget = C.ACCOUNT_SIZE * risk_pct / 100
+    risk_budget = C.ACCOUNT_SIZE * C.RISK_PER_TRADE_PCT / 100
     quantity = min(
         risk_budget / estimated_loss_per_unit,
         C.ACCOUNT_SIZE * C.LEVERAGE / entry,
@@ -3728,9 +3726,24 @@ def construct_plan(c, setup, meta):
     gate(distance + entry * 1e-12 >= min_distance, "BLOCKED_STOP_TOO_TIGHT")
     gate(stop_pct <= C.MAX_STOP_PCT + 1e-10, "BLOCKED_STOP_TOO_WIDE")
 
-    # Цели
-    tp1 = snap(entry + d * C.MIN_RR * distance, tick, d)
-    tp2 = snap(entry + d * (C.MIN_RR + 1.5) * distance, tick, d)
+    # Цели. Sweep3Candle: TP1 — противоположный фитиль первой свечи
+    # (long = high C1, short = low C1). TP2 — то же расстояние дальше.
+    evidence = setup.get("evidence") or {}
+    sweep_tp = None
+    if setup["strategy"] == "Sweep3Candle":
+        sweep_tp = evidence.get("tp")
+        if sweep_tp is None:
+            sweep_tp = evidence.get("c1_high") if d == 1 else evidence.get("c1_low")
+    if sweep_tp is not None:
+        tp1 = snap(float(sweep_tp), tick, d)
+        gate(d * (tp1 - entry) > 0, "BLOCKED_SWEEP_TP")
+        span = abs(tp1 - entry)
+        tp2 = snap(entry + d * span * 2, tick, d)
+        if d * (tp2 - tp1) <= 0:
+            tp2 = snap(tp1 + d * tick, tick, d)
+    else:
+        tp1 = snap(entry + d * C.MIN_RR * distance, tick, d)
+        tp2 = snap(entry + d * (C.MIN_RR + 1.5) * distance, tick, d)
 
     # Guard: уровни
     gate(
@@ -3739,10 +3752,10 @@ def construct_plan(c, setup, meta):
         "BLOCKED_INVALID_LEVELS",
     )
     rr = abs(tp1 - entry) / distance
-    gate(rr + 1e-10 >= C.MIN_RR, "BLOCKED_RR_LOW")
+    if sweep_tp is None:
+        gate(rr + 1e-10 >= C.MIN_RR, "BLOCKED_RR_LOW")
 
     # Позиция и итог
-    meta["score_hint"] = rule_score(c, {"d": setup["d"], "strategy": setup["strategy"]})
     position = calculate_position(entry, stop, meta)
     costs = (C.FEE_PCT_PER_SIDE + C.SLIPPAGE_PCT) / 100
     rr_net = (
@@ -4360,7 +4373,16 @@ def update_positions(state, ts, archive=None):
                     raise TemporaryError(f"{sym}: ожидается публикация funding")
                 if opening in settlements:
                     rate = settlements[opening]
-                    mark = funding_mark_price(sym, opening)
+                    if archive is None:
+                        mark = funding_mark_price(sym, opening)
+                    else:
+                        minutes = archive[sym]["minute"]
+                        idx = index_at(minutes, opening)
+                        if idx > 0 and minutes[idx - 1].t == opening:
+                            mark = minutes[idx - 1].c
+                        else:
+                            mark = bar.o
+                    require(mark > 0, f"{sym}: нет цены для funding")
                     funding_charge(p, rate, mark)
             result, notes = advance_bar(p, bar)
             events.extend(notes)
@@ -4646,8 +4668,8 @@ def smc_backtest_stats(history):
     smc_trades = [x for x in history if x.get("strategy") == "SMC"]
     if not smc_trades:
         return {"count": 0}
-    wins = [x for x in smc_trades if x.get("result") in ("TP1", "TP2", "BE_AFTER_TP1")]
-    losses = [x for x in smc_trades if x.get("result") == "SL"]
+    wins = [x for x in smc_trades if x.get("result") in ("TP2", "BE_AFTER_TP1")]
+    losses = [x for x in smc_trades if x.get("result") == "STOP"]
     timeouts = [x for x in smc_trades if x.get("result") == "TIMEOUT"]
     avg_r = average([x.get("net_r") or 0 for x in smc_trades])
     ob_trades = [x for x in smc_trades if "OB" in str(x.get("evidence", {}).get("kind", ""))]
@@ -4666,13 +4688,13 @@ def smc_backtest_stats(history):
 def strategy_stats(state):
     """Простая статистика по стратегиям из истории."""
     stats = {}
-    for item in state.get("history", [])[-200:]:
+    for item in state.get("closed", [])[-200:]:
         strat = item.get("strategy", "unknown")
         res = item.get("result")
         if strat not in stats:
             stats[strat] = {"count": 0, "wins": 0}
         stats[strat]["count"] += 1
-        if res in ("TP1", "TP2", "BE_AFTER_TP1"):
+        if res in ("TP2", "BE_AFTER_TP1"):
             stats[strat]["wins"] += 1
     return stats
 
@@ -5503,7 +5525,7 @@ def main():
     parser.add_argument("--end", help="Конец backtest, не включая: YYYY-MM-DD")
     parser.add_argument("--out", help="CSV-файл результатов backtest")
     parser.add_argument("--no-cache", action="store_true", help="Игнорировать кэш истории backtest и скачать заново")
-    parser.add_argument("--strategy", help="Тестировать только одну стратегию (SMC, Breakout, TrendPullback, CycleSync, Squeeze, SessionBreakout)")
+    parser.add_argument("--strategy", help="Тестировать только одну стратегию (SMC, Breakout, TrendPullback, CycleSync, Sweep3Candle, Squeeze, SessionBreakout)")
     args = parser.parse_args()
     if args.forward and (args.run or args.backtest or args.demo or args.check_market or args.resolve_pending):
         parser.error("--forward несовместим с выбранным режимом")
