@@ -63,6 +63,7 @@ UTC = timezone.utc
 HERE = Path(__file__).resolve().parent
 
 MINUTE = 60
+FIVE = 300          # 5 минут — для точки входа 3-свечных стратегий
 Q = 900
 H = 3600
 DAY = 86400
@@ -76,13 +77,15 @@ BYBIT_WS = "wss://stream.bybit.com/v5/public/linear"
 # ПАРАМЕТРЫ ТАЙМФРЕЙМОВ
 # ============================================================
 # Основные рабочие таймфреймы бота:
+# - 5m   : точка входа для 3-свечных стратегий (Sweep3Candle / CycleSync)
 # - 15m  : основной для входа и LTF-подтверждения
 # - 1h   : промежуточный (контекст, VWAP, объём)
 # - 4h   : старший для тренда и SMC
 # - 1d   : дневной тренд
 # Дополнительные: 6h, 12h, 1w, 1M — для CycleSync и старшего контекста
 
-TF_ENTRY = "15m"       # Таймфрейм для поиска входа
+TF_ENTRY = "15m"       # Таймфрейм для поиска входа (общие стратегии)
+TF_ENTRY_3C = "5m"     # Таймфрейм точки входа для 3-свечных стратегий
 TF_CONTEXT = "1h"      # Промежуточный контекст
 TF_TREND = "4h"        # Основной тренд
 TF_HIGHER = "1d"       # Старший тренд
@@ -111,8 +114,6 @@ def adaptive_smc_params(atr_pct):
         "min_sweep": SMC_MIN_SWEEP_ATR * mult,
         "min_displacement": SMC_MIN_DISPLACEMENT_ATR * mult,
     }
-
-          # Чуть больше допуска по заполнению
 
 # ============================================================
 # ПРИМЕРЫ СЕТАПОВ
@@ -186,10 +187,6 @@ TARGET_RR = 2.2                 # Целевой R:R
 SMC_RR_BONUS = 0.2              # Бонус R:R для качественных SMC
 HIGH_SCORE_RR_REDUCTION = 0.15  # Снижение требования при высоком score
 
-          # Максимальный % заполнения FVG
-
-
-
 TF = ("1M", "1w", "1d", "12h", "6h", "4h", "1h")
 
 STRATEGIES = {
@@ -206,7 +203,7 @@ WEEKDAYS = {
 }
 
 DEFAULTS = {
-    "SYMBOLS": "BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,BNBUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,DOTUSDT,LTCUSDT,BCHUSDT,NEARUSDT,ATOMUSDT,APTUSDT,MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,ZECUSDT,XAUUSDT,XAGUSDT",
+    "SYMBOLS": "BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,BNBUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,DOTUSDT,LTCUSDT,BCHUSDT,NEARUSDT,ATOMUSDT,APTUSDT,MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,ZECUSDT,XAUUSDT,XAGUSDT,HYPEUSDT,MOVEUSDT,CRVUSDT,1000SHIBUSDT,APEUSDT,ONDOUSDT,STRKUSDT,DASHUSDT,AAVEUSDT,GALAUSDT,1000PEPEUSDT,JELLYJELLYUSDT",
     "DATA_DIR": str(Path.home() / "smc_data_bybit_v4"),
     "CONFIG_FILE": "",
     "TG_BOT_TOKEN": "",
@@ -586,7 +583,7 @@ def market_data_result(sym, frames, ts, archive=None) -> Result:
         try:
             tick = ticker(sym)
             ts = now()
-            oi_rows = oi_history(sym, ts - 2 * H, ts) if True else []
+            oi_rows = oi_history(sym, ts - 2 * H, ts)
         except BotError:
             oi_rows = []
         oi = optional_number(tick.get("openInterest"))
@@ -1130,9 +1127,9 @@ def aggregate(rows, base_step, target):
         ))
     return result
 
-def prepare_frames(a, h, f, days):
+def prepare_frames(a5, a, h, f, days):
     return {
-        "15m": a, "1h": h, "4h": f,
+        "5m": a5, "15m": a, "1h": h, "4h": f,
         "6h": aggregate(h, H, 6 * H),
         "12h": aggregate(h, H, 12 * H),
         "1d": days,
@@ -1145,14 +1142,20 @@ def load_price_history(sym, start, end):
         left = start // step * step - warmup * step
         right = end // step * step
         return candles(sym, step, max(0, left), right)
-    return prepare_frames(get(Q, 180), get(H, 760), get(4 * H, 180), get(DAY, 1900))
+    return prepare_frames(
+        get(FIVE, 300),   # 5m
+        get(Q, 180),      # 15m
+        get(H, 760),      # 1h
+        get(4 * H, 180),  # 4h
+        get(DAY, 1900),   # 1d
+    )
 
 def index_at(rows, ts):
     return bisect_right(rows, ts, key=lambda x: x[0])
 
 def frames_at(history, ts):
     limits = {
-        "15m": 180, "1h": 200, "4h": 150, "6h": 80,
+        "5m": 200, "15m": 180, "1h": 200, "4h": 150, "6h": 80,
         "12h": 60, "1d": 120, "1w": 100, "1M": 60,
     }
     result = {}
@@ -1160,7 +1163,7 @@ def frames_at(history, ts):
         rows = history[tf]
         end = index_at(rows, ts)
         result[tf] = rows[max(0, end - limit):end]
-    minimums = {"15m": (Q, 100), "1h": (H, 80), "4h": (4 * H, 24), "1d": (DAY, 20)}
+    minimums = {"5m": (FIVE, 60), "15m": (Q, 100), "1h": (H, 80), "4h": (4 * H, 24), "1d": (DAY, 20)}
     for tf, (step, minimum) in minimums.items():
         rows = result[tf]
         require(
@@ -3147,7 +3150,7 @@ def build_context(sym, frames, btc, ts, mood):
         "bull_count": list(trends.values()).count(1),
         "bear_count": list(trends.values()).count(-1),
         "regime": regime, "regime_desc": regime_description(regime), "suitable_strategies": regime_suitable_strategies(regime), "session": session_name(ts),
-        "microstructure": market_microstructure(md),
+        "microstructure": {},  # заполняется после получения market data
         "adx_15m": current_adx, "di_plus": di_plus, "di_minus": di_minus, "di_diff": round(di_diff, 2), "adx_slope": adx_slope, "bb_width_ratio": bb, "bb": bb_full,
         "volatility_ratio": round(volatility, 3),
         "atr_pct": round(atr_pct, 3),
@@ -3177,6 +3180,7 @@ def build_context(sym, frames, btc, ts, mood):
         "displacement_15m": recent_displacement(a),
         "displacement_1h": recent_displacement(h),
         "ltf": {side_name(d): ltf_confirmation(a, h, d) for d in (1, -1)},
+        "ltf_5m": {side_name(d): ltf_confirmation(frames.get("5m", a), h, d) for d in (1, -1)},
         "idm": {side_name(d): inducement(a, price, atr15, d) for d in (1, -1)},
         "pools": {"buy": pools(a, -1) + pools(h, -1), "sell": pools(a, 1) + pools(h, 1)},
         "cycles": {tf: cycle_structure(frames[tf]) for tf in ("4h", "6h", "12h", "1d")},
@@ -3338,12 +3342,16 @@ def find_setups(c, frames):
                     add("SMC", tf, d, price, smc["anchor"], atr15 * 0.25, smc)
                 elif smc and not smc_4h_bias(frames, d):
                     reasons.append("SMC_4H_CONFLICT")
-                # Sweep3Candle на 4h и 6h
+                # Sweep3Candle на 4h и 6h — точка входа подтверждается на 5m
                 for htf in ("4h", "6h"):
                     htf_rows = frames.get(htf, [])
                     sweep = liquidity_sweep_3candle(htf_rows, d)
                     if sweep:
-                        add("Sweep3Candle", htf, d, sweep["entry"], sweep["sl"], atr15 * 0.2, sweep)
+                        lt5 = c.get("ltf_5m", {}).get(action, {})
+                        if lt5.get("score", 0) >= 2 and lt5.get("body"):
+                            add("Sweep3Candle", htf, d, sweep["entry"], sweep["sl"], atr15 * 0.2, sweep)
+                        else:
+                            reasons.append("WAIT_LTF_5M_SWEEP")
                         break
             # Адаптивный выбор стратегии по режиму рынка
             regime = c["regime"]
@@ -3380,7 +3388,8 @@ def find_setups(c, frames):
         cycles = c["cycles"]
         for tf in ("4h", "6h"):
             model = cycles[tf]
-            status = _cycle_valid(model, d, trends, cycles, c, lt)
+            lt5 = c.get("ltf_5m", {}).get(action, {})
+            status = _cycle_valid(model, d, trends, cycles, c, lt5)
             if status is None:
                 continue
             if status != "OK":
@@ -4902,6 +4911,10 @@ def scan(state, ts, archive=None):
 
             md = market_data(sym, frames, cutoff if backtest else now(), archive)
             c["market"] = md
+            c["microstructure"] = market_microstructure(md)
+            c["volume_analysis"] = volume_analysis(frames["15m"])
+            c["vol_regime"] = crypto_volatility_regime(c.get("atr_pct", 0), sym)
+            c["imbalance_velocity"] = 0.0
 
             valid = []
             rejected = []
@@ -4972,6 +4985,7 @@ def scan(state, ts, archive=None):
 
             if not backtest:
                 c["market"] = market_data(sym, frames, current)
+                c["microstructure"] = market_microstructure(c["market"])
 
             market_log_fields(row, c)
             grade(c, row)
@@ -5349,6 +5363,7 @@ def demo():
     logger.info("Автономная проверка Bybit SMC V4.1")
     ts = int(datetime(2025, 1, 7, 12, 0, tzinfo=UTC).timestamp())
     history = prepare_frames(
+        synthetic_series(ts, FIVE, 200),
         synthetic_series(ts, Q, 180),
         synthetic_series(ts, H, 760),
         synthetic_series(ts, 4 * H, 180),
