@@ -5261,6 +5261,73 @@ def clear_cache(folder):
     if folder.exists():
         shutil.rmtree(folder, ignore_errors=True)
 
+def _pack_symbol(data):
+    return {
+        "frames": {tf: [_bar_to_tuple(b) for b in rows] for tf, rows in data["frames"].items()},
+        "minute": [_bar_to_tuple(b) for b in data["minute"]],
+        "funding": list(data["funding"]),
+        "oi": list(data["oi"]),
+    }
+
+def _unpack_symbol(packed):
+    frames = {tf: [_bar_from_tuple(r) for r in rows] for tf, rows in packed["frames"].items()}
+    return {
+        "frames": frames,
+        "minute": [_bar_from_tuple(r) for r in packed["minute"]],
+        "funding": [(int(t), float(r)) for t, r in packed["funding"]],
+        "oi": [(int(t), float(v)) for t, v in packed["oi"]],
+    }
+
+def symbol_part_path(folder, sym):
+    return folder / "parts" / f"{sym}.json"
+
+def save_symbol_part(folder, start, end, sym, data):
+    part_dir = folder / "parts"
+    part_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = {"schema": CACHE_SCHEMA, "start": start, "end": end, "symbol": sym, **_pack_symbol(data)}
+    target = symbol_part_path(folder, sym)
+    tmp = part_dir / f"{sym}.tmp"
+    with tmp.open("w", encoding="utf-8") as file:
+        file.write(json.dumps(payload, ensure_ascii=False))
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(tmp, target)
+
+def load_symbol_part(folder, start, end, sym):
+    target = symbol_part_path(folder, sym)
+    if not target.exists():
+        return None
+    try:
+        packed = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(packed, dict):
+        return None
+    if packed.get("schema") != CACHE_SCHEMA or packed.get("start") != start or packed.get("end") != end or packed.get("symbol") != sym:
+        return None
+    try:
+        return _unpack_symbol(packed)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+def symbol_part_ok(sym, data, start, end):
+    try:
+        frames_at(data["frames"], start)
+    except BotError:
+        return False
+    if sym not in C.symbols:
+        return True
+    minutes = data.get("minute") or []
+    if len(minutes) != (end - start) // MINUTE or not minutes:
+        return False
+    if minutes[0].t != start + MINUTE or minutes[-1].t != end:
+        return False
+    if not data.get("funding"):
+        return False
+    if C.REQUIRE_MARKET_DATA and not data.get("oi"):
+        return False
+    return True
+
 def run_backtest(args):
     # Фиксированный период по умолчанию (не зависит от текущей даты)
     DEFAULT_START = parse_date("2026-09-29")
@@ -5281,6 +5348,7 @@ def run_backtest(args):
     logger.info("=" * 60)
     folder = cache_dir_for(start, end)
     use_cache = not getattr(args, "no_cache", False)
+    archive = None
     if use_cache and _cache_manifest_ok(folder, start, end, all_symbols):
         cached = load_cache(folder, all_symbols)
         if cached is not None:
@@ -5302,38 +5370,49 @@ def run_backtest(args):
             logger.info("Данные кэша проверены.")
         else:
             logger.warning("Кэш повреждён — будет перекачан.")
-            use_cache = False
-    else:
-        use_cache = False
-    if not use_cache:
+    if archive is None:
         archive = {}
+        if use_cache:
+            for sym in all_symbols:
+                part = load_symbol_part(folder, start, end, sym)
+                if part is not None and symbol_part_ok(sym, part, start, end):
+                    archive[sym] = part
+            if archive:
+                logger.info("Частичный кэш: %s из %s", len(archive), len(all_symbols))
         for sym in all_symbols:
+            if sym in archive:
+                logger.info("Кэш: %s", sym)
+                continue
             logger.info("Загрузка истории: %s", sym)
             instrument(sym)
             history = load_price_history(sym, start, end)
             frames_at(history, start)
             archive[sym] = {"frames": history, "minute": [], "funding": [], "oi": []}
-            if sym not in C.symbols:
-                continue
-            minute_rows = candles(sym, MINUTE, start, end)
-            require(
-                len(minute_rows) == (end - start) // MINUTE
-                and minute_rows[0].t == start + MINUTE
-                and minute_rows[-1].t == end,
-                f"{sym}: неполная минутная история backtest",
-            )
-            funding_rows = funding_history(sym, start - 25 * DAY, end)
-            require(funding_rows, f"{sym}: отсутствует история funding")
-            try:
-                oi_rows = oi_history(sym, start - 2 * H, end)
-            except BotError:
+            if sym in C.symbols:
+                minute_rows = candles(sym, MINUTE, start, end)
+                require(
+                    len(minute_rows) == (end - start) // MINUTE
+                    and minute_rows[0].t == start + MINUTE
+                    and minute_rows[-1].t == end,
+                    f"{sym}: неполная минутная история backtest",
+                )
+                funding_rows = funding_history(sym, start - 25 * DAY, end)
+                require(funding_rows, f"{sym}: отсутствует история funding")
+                try:
+                    oi_rows = oi_history(sym, start - 2 * H, end)
+                except BotError:
+                    if C.REQUIRE_MARKET_DATA:
+                        raise
+                    oi_rows = []
                 if C.REQUIRE_MARKET_DATA:
-                    raise
-                oi_rows = []
-            if C.REQUIRE_MARKET_DATA:
-                require(oi_rows, f"{sym}: отсутствует история OI")
-            archive[sym].update({"minute": minute_rows, "funding": funding_rows, "oi": oi_rows})
-            logger.info("  1m: %s · OI: %s · Funding: %s", len(minute_rows), len(oi_rows), len(funding_rows))
+                    require(oi_rows, f"{sym}: отсутствует история OI")
+                archive[sym].update({"minute": minute_rows, "funding": funding_rows, "oi": oi_rows})
+                logger.info("  1m: %s · OI: %s · Funding: %s", len(minute_rows), len(oi_rows), len(funding_rows))
+            try:
+                save_symbol_part(folder, start, end, sym, archive[sym])
+                logger.info("Кэш записан: %s", sym)
+            except OSError as exc:
+                logger.warning("Кэш не записан %s: %s", sym, type(exc).__name__)
         try:
             save_cache(folder, start, end, all_symbols, archive)
             logger.info("Кэш сохранён: %s", folder)
