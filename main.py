@@ -584,7 +584,10 @@ def market_data_result(sym, frames, ts, archive=None) -> Result:
     else:
         try:
             tick = ticker(sym)
-            ts = now()
+        except BotError as e:
+            return Result.err(str(e))
+        ts = now()
+        try:
             oi_rows = oi_history(sym, ts - 2 * H, ts)
         except BotError:
             oi_rows = []
@@ -1638,14 +1641,17 @@ def low_volume_risk(c):
     vol_ratio = c.get("vol_ratio_15m", 1.0)
     return vol_ratio < 0.7
 
-def oi_manipulation_risk(md, row):
-    """Подозрительное поведение OI."""
+def oi_manipulation_risk(md, row, change=None):
+    """Подозрительное поведение OI.
+    Изменение цены берётся из контекста: в market_data его нет.
+    """
     oi_1h = md.get("oi_1h_pct")
     if oi_1h is None:
         return False
-    # Резкое падение OI при движении в нашу сторону может быть ликвидацией
     d = 1 if row.get("action") == "buy" else -1
-    change = md.get("change_1h_pct") or 0
+    if change is None:
+        change = md.get("change_1h_pct")
+    change = change or 0
     if oi_1h < -6 and d * change > 0.3:
         return True
     return False
@@ -1698,8 +1704,11 @@ def metal_liquidity_ok(md, row):
     """
     if not is_metal(row.get("symbol", "")):
         return True
+    # В backtest стакана нет: depth=None — это не тонкий стакан.
+    if md.get("historical") or md.get("depth") is None:
+        return True
     spread = md.get("spread_pct") or 0
-    depth = md.get("depth") or 0
+    depth = md["depth"]
     notional = row.get("notional") or 1
     # Более мягкие пороги для металлов
     if spread > 0.25:
@@ -1741,21 +1750,21 @@ def assess_liquidity(md, row, c):
     """
     score = 50
     flags = []
-    # Спред
-    spread = md.get("spread_pct") or 0
-    if spread > 0.15:
-        score -= 20
-        flags.append("wide_spread")
-    elif spread < 0.05:
-        score += 10
-    # Глубина стакана
-    depth = md.get("depth") or 0
+    spread = md.get("spread_pct")
+    if spread is not None:
+        if spread > 0.15:
+            score -= 20
+            flags.append("wide_spread")
+        elif spread < 0.05:
+            score += 10
+    depth = md.get("depth")
     notional = row.get("notional") or 1
-    if depth < notional * 3:
-        score -= 15
-        flags.append("thin_book")
-    elif depth > notional * 10:
-        score += 10
+    if depth is not None:
+        if depth < notional * 3:
+            score -= 15
+            flags.append("thin_book")
+        elif depth > notional * 10:
+            score += 10
     # Order Flow Imbalance
     ofi = order_flow_imbalance(md, row)
     row["ofi"] = ofi
@@ -2579,67 +2588,55 @@ def ltf_confirmation(a, h, d):
 # CycleSync
 
 def liquidity_sweep_3candle(rows, d):
-    """Стратегия: 3 свечи (4h/6h).
-    C2 фитилём снимает ликвидность C1, но тело закрывается внутри C1.
+    """Стратегия Sweep3Candle на закрытых свечах 4h/6h.
+    C1 = предпоследняя, C2 = последняя закрытая.
+    C2 фитилём снимает экстремум C1, тело C2 закрывается внутри C1.
     SL = фитиль C1, TP = противоположный фитиль C1.
-    Вход по FVG в сторону сделки.
+    Вход — середина ближайшего незаполненного FVG в сторону сделки.
     """
-    if len(rows) < 5:
+    if len(rows) < 5 or d not in (1, -1):
         return None
-    c1, c2, c3 = rows[-4], rows[-3], rows[-2]  # C1, C2, C3 (последняя закрытая)
-    # Направление: d=1 (long) — C2 снимает минимум C1
+    c1, c2 = rows[-2], rows[-1]
     if d == 1:
-        # C2 фитилём берёт ликвидность ниже C1
         swept = c2.l < c1.l
-        # Тело C2 закрывается внутри C1
-        body_inside = c1.l < c2.c < c1.h and c1.l < c2.o < c1.h
-        if not (swept and body_inside):
-            return None
-        sl = c1.l  # стоп на фитиль C1 (минимум)
-        tp = c1.h  # TP на противоположный фитиль
-        # Ищем FVG в сторону сделки (бычий)
-        fvg = None
-        for i in range(len(rows) - 3, max(0, len(rows) - 8), -1):
-            if rows[i].l > rows[i - 2].h:
-                fvg = (rows[i - 2].h, rows[i].l)
-                break
-        if not fvg:
-            return None
-        entry = (fvg[0] + fvg[1]) / 2  # середина FVG
-        return {
-            "type": "sweep_3candle",
-            "sl": sl,
-            "tp": tp,
-            "entry": entry,
-            "fvg": fvg,
-            "c1_low": c1.l,
-            "c1_high": c1.h,
-        }
+        sl, tp = c1.l, c1.h
     else:
-        # Short: C2 снимает максимум C1
         swept = c2.h > c1.h
-        body_inside = c1.l < c2.c < c1.h and c1.l < c2.o < c1.h
-        if not (swept and body_inside):
-            return None
-        sl = c1.h
-        tp = c1.l
-        fvg = None
-        for i in range(len(rows) - 3, max(0, len(rows) - 8), -1):
-            if rows[i].h < rows[i - 2].l:
-                fvg = (rows[i].h, rows[i - 2].l)
-                break
-        if not fvg:
-            return None
-        entry = (fvg[0] + fvg[1]) / 2
-        return {
-            "type": "sweep_3candle",
-            "sl": sl,
-            "tp": tp,
-            "entry": entry,
-            "fvg": fvg,
-            "c1_low": c1.l,
-            "c1_high": c1.h,
-        }
+        sl, tp = c1.h, c1.l
+    body_inside = c1.l <= c2.o <= c1.h and c1.l <= c2.c <= c1.h
+    if not (swept and body_inside and tp > sl):
+        return None
+    fvg = None
+    for i in range(len(rows) - 1, max(1, len(rows) - 8), -1):
+        if i < 2:
+            break
+        later = rows[i + 1:]
+        if d == 1 and rows[i].l > rows[i - 2].h:
+            low, high = rows[i - 2].h, rows[i].l
+            if any(bar.c <= low for bar in later):
+                continue
+            fvg = [low, high]
+            break
+        if d == -1 and rows[i].h < rows[i - 2].l:
+            low, high = rows[i].h, rows[i - 2].l
+            if any(bar.c >= high for bar in later):
+                continue
+            fvg = [low, high]
+            break
+    if not fvg:
+        return None
+    entry = (fvg[0] + fvg[1]) / 2
+    if d * (entry - sl) <= 0 or d * (tp - entry) <= 0:
+        return None
+    return {
+        "type": "sweep_3candle",
+        "sl": sl,
+        "tp": tp,
+        "entry": entry,
+        "fvg": fvg,
+        "c1_low": c1.l,
+        "c1_high": c1.h,
+    }
 
 def three_candle_direction(rows):
     if len(rows) < 3:
@@ -2875,7 +2872,9 @@ def smc_setup(rows, a, d, atr15):
                 continue
             # Улучшенные фильтры SMC
             zone_width = abs(high - low)
-            params = adaptive_smc_params(1.5)  # можно передать реальный atr_pct
+            ref_price = a[-1].c if a else 0.0
+            atr_pct = (atr15 / ref_price * 100) if ref_price > 0 else 1.5
+            params = adaptive_smc_params(atr_pct)
             if zone_width < params["min_zone"] * atr15:
                 continue
             # Минимальный размер sweep
@@ -3227,20 +3226,17 @@ def session_range_breakout(frames, d, atr15):
     rows_15m = frames.get("15m", [])
     if len(rows_15m) < 50:
         return None
-    # Азиатская сессия примерно 00:00-08:00 UTC
-    asian_high = None
-    asian_low = None
-    asian_bars = []
-    for bar in rows_15m[-40:-8]:
-        hour = utc(bar.t).hour
-        if 0 <= hour < 8:
-            asian_bars.append(bar)
-            if asian_high is None or bar.h > asian_high:
-                asian_high = bar.h
-            if asian_low is None or bar.l < asian_low:
-                asian_low = bar.l
-    if asian_high is None or asian_low is None or len(asian_bars) < 8:
+    last = rows_15m[-1]
+    last_open = last.t - Q
+    day = last_open // DAY * DAY
+    # Пока Азия не закрыта, берём уже завершённую сессию предыдущих суток.
+    if last_open % DAY < 8 * H:
+        day -= DAY
+    asian_bars = [bar for bar in rows_15m if day <= bar.t - Q < day + 8 * H]
+    if len(asian_bars) < 8:
         return None
+    asian_high = max(bar.h for bar in asian_bars)
+    asian_low = min(bar.l for bar in asian_bars)
     range_size = asian_high - asian_low
     if range_size < 0.4 * atr15:
         return None
@@ -3620,13 +3616,23 @@ def grade(c, row):
     if row["strategy"] == "SMC":
         gate(not c["idm"][row["action"]]["unswept"], "BLOCKED_IDM_UNSWEPT")
 
-    # Защита от манипуляций
+    # Защита от манипуляций. Штраф реально снижает score (повторный grade не удваивает его).
+    manip = 0
+    extra = []
     if is_obvious_level(c, row):
-        row["filter_penalty"] = row.get("filter_penalty", 0) + 6
+        manip += 6
+        extra.append("OBVIOUS_LEVEL")
     if low_volume_risk(c):
-        row["filter_penalty"] = row.get("filter_penalty", 0) + 4
+        manip += 4
+        extra.append("LOW_VOLUME")
+    row["filter_penalty"] = manip
+    if manip:
+        score = max(0, score - manip)
+        row["score"] = score
+        row["notes"] = ((row.get("notes") or "") + " " + " ".join(extra)).strip()
+        gate(score >= C.MIN_SCORE, "BLOCKED_SCORE")
     md = c.get("market") or {}
-    if oi_manipulation_risk(md, row):
+    if oi_manipulation_risk(md, row, c.get("change_1h_pct")):
         raise Blocked("BLOCKED_OI_MANIPULATION")
     # Оценка ликвидности
     liq = assess_liquidity(md, row, c)
@@ -3636,8 +3642,8 @@ def grade(c, row):
     # Дополнительная проверка для металлов
     if is_metal(row.get("symbol", "")) and not metal_liquidity_ok(md, row):
         gate(row.get("score", 0) >= 80, "BLOCKED_METAL_LIQUIDITY")
-    # Фильтр по слишком тонкому стакану
-    if (md.get("depth") or 0) < 5000:
+    # Фильтр по слишком тонкому стакану. None = стакана нет (backtest), не ноль.
+    if md.get("depth") is not None and md["depth"] < 5000:
         gate(row.get("score", 0) >= 80, "BLOCKED_THIN_BOOK")
     # Volume Profile filter
     poc_a = c.get("poc_analysis") or {}
@@ -4327,8 +4333,8 @@ def advance_bar(p, bar):
     p["mfe_pct"] = max(p["mfe_pct"], fav_move / entry * 100)
     p["mae_pct"] = max(p["mae_pct"], adv_move / entry * 100)
 
-    # Early Return: тайм-аут
-    if p["cursor"] >= p["deadline"]:
+    # Early Return: тайм-аут. До входа deadline ещё нет.
+    if p.get("deadline") is not None and p["cursor"] >= p["deadline"]:
         return close_position(p, "TIMEOUT", bar.c), events
 
     return None, events
@@ -5497,6 +5503,36 @@ def demo():
         row = construct_plan(example_context, setup, meta)
         require(row["rr"] + 1e-10 >= C.MIN_RR, "Ошибка расчёта R:R после коррекции стопа")
         require(row["risk_usdt"] <= C.ACCOUNT_SIZE * C.RISK_PER_TRADE_PCT / 100 + 1e-8, "Превышен расчётный риск")
+    sweep_rows = []
+    px = 100.0
+    for i in range(8):
+        o = px
+        c = px + (0.4 if i % 2 == 0 else -0.2)
+        sweep_rows.append(Bar(
+            ts + i * 4 * H, o, max(o, c) + 0.3, min(o, c) - 0.3, c, 100, 10000,
+        ))
+        px = c
+    # Бычий FVG между барами 3 и 5, C1 = бар 6, sweep = бар 7.
+    sweep_rows[3] = Bar(sweep_rows[3].t, 100.0, 100.2, 99.6, 100.1, 100, 10000)
+    sweep_rows[4] = Bar(sweep_rows[4].t, 100.1, 100.5, 99.8, 100.4, 100, 10000)
+    sweep_rows[5] = Bar(sweep_rows[5].t, 101.9, 102.4, 101.8, 102.2, 100, 10000)
+    sweep_rows[6] = Bar(sweep_rows[6].t, 102.2, 104.0, 100.0, 103.0, 100, 10000)
+    sweep_rows[7] = Bar(sweep_rows[7].t, 102.0, 103.5, 99.0, 101.5, 100, 10000)
+    found = liquidity_sweep_3candle(sweep_rows, 1)
+    require(found is not None and found["c1_low"] == 100.0 and found["tp"] == 104.0, "Sweep3: неверные C1/TP")
+    require(found["sl"] == 100.0 and abs(found["entry"] - 101.0) < 1e-9, "Sweep3: неверный вход FVG")
+    require(isinstance(found["fvg"], list), "Sweep3: FVG должен быть списком для JSON")
+    json.dumps({"evidence": found}, allow_nan=False)
+    require(liquidity_sweep_3candle(sweep_rows[:3], 1) is None, "Sweep3: короткая серия")
+    empty_deadline = {
+        "symbol": "BTCUSDT", "action": "buy", "entry": 100.0, "stop": 98.0,
+        "tp1": 104.0, "tp2": 108.0, "cursor": ts, "expiry": ts + 10 * H,
+        "deadline": None, "ts_entry": None, "tp1_hit": False, "mfe_pct": 0.0, "mae_pct": 0.0,
+    }
+    no_fill = Bar(ts + MINUTE, 101, 101.2, 100.8, 101.1, 1, 100)
+    result, _events = advance_bar(dict(empty_deadline), no_fill)
+    require(result is None, "До входа deadline=None не должен закрывать сделку")
+    logger.info("OK: Sweep3Candle, FVG и таймаут до входа")
     logger.info("OK: LONG/SHORT, стоп, R:R и риск позиции")
     logger.info("=" * 50)
     logger.info("Встроенная автономная проверка завершена.")
@@ -5626,6 +5662,7 @@ def main():
         if args.check_market:
             return check_market()
         if args.strategy:
+            require(args.strategy in STRATEGIES, "Неизвестная стратегия: " + args.strategy)
             C.ONLY_STRATEGY = args.strategy
             logger.info("Тестируется только стратегия: %s", args.strategy)
         if args.backtest:
