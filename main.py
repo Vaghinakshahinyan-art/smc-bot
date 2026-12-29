@@ -3665,10 +3665,11 @@ def calculate_position(entry, stop, meta):
     costs = (C.FEE_PCT_PER_SIDE + C.SLIPPAGE_PCT) / 100
     estimated_loss_per_unit = distance + costs * (entry + stop)
     base_risk = C.ACCOUNT_SIZE * C.RISK_PER_TRADE_PCT / 100
-    # Адаптивный риск по score
+    # Адаптивный риск: от 0.5% до 2% в зависимости от score
     score = meta.get("score_hint", 75)
-    risk_mult = 1.15 if score >= 85 else 1.0 if score >= 75 else 0.85
-    risk_budget = base_risk * risk_mult
+    # score 60 → 0.5%, score 90+ → 2.0%
+    risk_pct = 0.5 + (min(max(score, 60), 90) - 60) / 30 * 1.5
+    risk_budget = C.ACCOUNT_SIZE * risk_pct / 100
     quantity = min(
         risk_budget / estimated_loss_per_unit,
         C.ACCOUNT_SIZE * C.LEVERAGE / entry,
@@ -5239,8 +5240,11 @@ def clear_cache(folder):
         shutil.rmtree(folder, ignore_errors=True)
 
 def run_backtest(args):
-    end = parse_date(args.end) if args.end else now() // DAY * DAY - DAY
-    start = parse_date(args.start) if args.start else end - 90 * DAY
+    # Фиксированный период по умолчанию (не зависит от текущей даты)
+    DEFAULT_START = parse_date("2026-09-29")
+    DEFAULT_END = parse_date("2026-12-28")
+    end = parse_date(args.end) if args.end else DEFAULT_END
+    start = parse_date(args.start) if args.start else DEFAULT_START
     require(start < end <= now(), "Некорректный период backtest")
     require(end - start <= 90 * DAY, "За один запуск разрешено максимум 90 дней.")
     all_symbols = list(dict.fromkeys(["BTCUSDT", *C.symbols]))
