@@ -205,7 +205,7 @@ WEEKDAYS = {
 }
 
 DEFAULTS = {
-    "SYMBOLS": "BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,BNBUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,DOTUSDT,LTCUSDT,BCHUSDT,NEARUSDT,ATOMUSDT,APTUSDT,MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,ZECUSDT,XAUUSDT,XAGUSDT,HYPEUSDT,MOVEUSDT,CRVUSDT,SHIB1000USDT,APEUSDT,ONDOUSDT,STRKUSDT,DASHUSDT,AAVEUSDT,GALAUSDT,1000PEPEUSDT,JELLYJELLYUSDT",
+    "SYMBOLS": "BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,BNBUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,DOTUSDT,LTCUSDT,BCHUSDT,NEARUSDT,ATOMUSDT,APTUSDT,MNTUSDT,RIVERUSDT,ZROUSDT,ARBUSDT,WLFIUSDT,ZECUSDT,XAUUSDT,XAGUSDT,HYPEUSDT,MOVEUSDT,CRVUSDT,SHIBA1000USDT,APEUSDT,ONDOUSDT,STRKUSDT,DASHUSDT,AAVEUSDT,GALAUSDT,1000PEPEUSDT,JELLYJELLYUSDT",
     "DATA_DIR": str(Path.home() / "smc_data_bybit_v4"),
     "CONFIG_FILE": "",
     "TG_BOT_TOKEN": "",
@@ -1886,8 +1886,8 @@ def regime_suitable_strategies(regime):
         "trending_up": ["TrendPullback", "SMC", "Breakout"],
         "trending_down": ["TrendPullback", "SMC", "Breakout"],
         "squeeze": ["Squeeze", "SessionBreakout"],
-        "ranging": ["SessionBreakout", "SMC"],
-        "high_volatility": ["SMC"],
+        "ranging": ["SessionBreakout", "SMC", "Sweep3Candle"],
+        "high_volatility": ["SMC", "Sweep3Candle"],
     }
     return mapping.get(regime, [])
 
@@ -2628,6 +2628,9 @@ def liquidity_sweep_3candle(rows, d):
     entry = (fvg[0] + fvg[1]) / 2
     if d * (entry - sl) <= 0 or d * (tp - entry) <= 0:
         return None
+    # Цена уже закрылась за серединой FVG в сторону сделки — вход опоздал.
+    if d * (c2.c - entry) > 0:
+        return None
     return {
         "type": "sweep_3candle",
         "sl": sl,
@@ -2637,6 +2640,92 @@ def liquidity_sweep_3candle(rows, d):
         "c1_low": c1.l,
         "c1_high": c1.h,
     }
+
+def _bar_range(bar):
+    return max(bar.h - bar.l, 1e-12)
+
+def _bar_body(bar):
+    return abs(bar.c - bar.o)
+
+def _bar_dir(bar):
+    if bar.c > bar.o:
+        return 1
+    if bar.c < bar.o:
+        return -1
+    return 0
+
+def detect_candle_patterns(rows):
+    """Классические свечные паттерны на последних 1–3 закрытых свечах.
+    d = 1 бычий, -1 медвежий, 0 нейтральный. Не открывает сделку сам.
+    """
+    if len(rows) < 3:
+        return []
+    a, b, c = rows[-3], rows[-2], rows[-1]
+    found = []
+
+    def add(name, d):
+        found.append({"name": name, "d": d})
+
+    cr, cb = _bar_range(c), _bar_body(c)
+    br, bb = _bar_range(b), _bar_body(b)
+    upper = c.h - max(c.o, c.c)
+    lower = min(c.o, c.c) - c.l
+    cd, bd, ad = _bar_dir(c), _bar_dir(b), _bar_dir(a)
+
+    if cb <= 0.1 * cr:
+        if lower >= 0.6 * cr and upper <= 0.1 * cr:
+            add("dragonfly_doji", 1)
+        elif upper >= 0.6 * cr and lower <= 0.1 * cr:
+            add("gravestone_doji", -1)
+        else:
+            add("doji", 0)
+    if cb <= 0.35 * cr and lower >= 2 * max(cb, cr * 0.05) and upper <= 0.3 * cr:
+        add("hammer" if bd <= 0 else "hanging_man", 1 if bd <= 0 else -1)
+    if cb <= 0.35 * cr and upper >= 2 * max(cb, cr * 0.05) and lower <= 0.3 * cr:
+        add("inverted_hammer" if bd <= 0 else "shooting_star", 1 if bd <= 0 else -1)
+    if cb >= 0.9 * cr and cd:
+        add("marubozu", cd)
+    if 0.1 * cr < cb <= 0.3 * cr and upper >= 0.25 * cr and lower >= 0.25 * cr:
+        add("spinning_top", 0)
+    if lower >= 2 * cb and lower > upper * 2 and cd >= 0:
+        add("pin_bar", 1)
+    elif upper >= 2 * cb and upper > lower * 2 and cd <= 0:
+        add("pin_bar", -1)
+    if cd and bd == -cd and c.o <= min(b.o, b.c) and c.c >= max(b.o, b.c) and cb > bb:
+        add("engulfing", cd)
+    if bd and cd == -bd and max(c.o, c.c) <= max(b.o, b.c) and min(c.o, c.c) >= min(b.o, b.c) and cb < bb * 0.6:
+        add("harami", cd)
+    mid_b = (b.o + b.c) / 2
+    if bd == -1 and cd == 1 and c.o < b.l and c.c > mid_b and c.c < b.o:
+        add("piercing_line", 1)
+    if bd == 1 and cd == -1 and c.o > b.h and c.c < mid_b and c.c > b.o:
+        add("dark_cloud", -1)
+    if abs(c.l - b.l) <= 0.1 * cr and cd == 1 and bd == -1:
+        add("tweezer_bottom", 1)
+    if abs(c.h - b.h) <= 0.1 * cr and cd == -1 and bd == 1:
+        add("tweezer_top", -1)
+    if max(c.h, c.l) and c.h <= b.h and c.l >= b.l:
+        add("inside_bar", 0)
+    ar, ab = _bar_range(a), _bar_body(a)
+    if ad == -1 and cd == 1 and ab >= 0.5 * ar and cb >= 0.5 * cr and bb <= 0.35 * br and c.c > (a.o + a.c) / 2:
+        add("morning_star", 1)
+    if ad == 1 and cd == -1 and ab >= 0.5 * ar and cb >= 0.5 * cr and bb <= 0.35 * br and c.c < (a.o + a.c) / 2:
+        add("evening_star", -1)
+    if ad == bd == cd == 1 and a.c < b.c < c.c and a.o < b.o < c.o and min(ab, bb, cb) >= 0.5 * min(ar, br, cr):
+        add("three_white_soldiers", 1)
+    if ad == bd == cd == -1 and a.c > b.c > c.c and a.o > b.o > c.o and min(ab, bb, cb) >= 0.5 * min(ar, br, cr):
+        add("three_black_crows", -1)
+    return found
+
+def candle_pattern_bias(patterns):
+    """Сводит найденные паттерны к направлению и списку имён."""
+    score = sum(item["d"] for item in patterns if item["d"])
+    names = [item["name"] for item in patterns]
+    if score > 0:
+        return 1, names
+    if score < 0:
+        return -1, names
+    return 0, names
 
 def three_candle_direction(rows):
     if len(rows) < 3:
@@ -3180,6 +3269,11 @@ def build_context(sym, frames, btc, ts, mood):
         "fear_greed": mood.get("fear_greed"), "btc_dominance": mood.get("btc_dominance"),
         "displacement_15m": recent_displacement(a),
         "displacement_1h": recent_displacement(h),
+        "candle_patterns": {
+            "15m": detect_candle_patterns(a),
+            "1h": detect_candle_patterns(h),
+            "4h": detect_candle_patterns(f),
+        },
         "ltf": {side_name(d): ltf_confirmation(a, h, d) for d in (1, -1)},
         "ltf_5m": {side_name(d): ltf_confirmation(frames.get("5m", a), h, d) for d in (1, -1)},
         "idm": {side_name(d): inducement(a, price, atr15, d) for d in (1, -1)},
@@ -3275,40 +3369,84 @@ def session_range_breakout(frames, d, atr15):
 # ============================================================
 
 def squeeze_setup(frames, d, c):
-    """Пробой после сжатия Bollinger Bands."""
+    """Пробой после сжатия Bollinger Bands.
+
+    Вход только когда сжатие сгорает: недавно полосы были узкими и уже
+    расширяются, два закрытия за полосой, объём, 1h, ADX и MACD в сторону
+    сделки. Далеко за полосой (больше 0.5 ATR) не входим.
+    """
     bb = c.get("bb")
     if not bb or c.get("regime") != "squeeze":
         return None
     rows = frames.get("15m", [])
-    if len(rows) < 30:
+    if len(rows) < 40:
         return None
-    # Условия squeeze: узкие полосы + низкая волатильность
-    if bb.get("width", 1) > 0.04:
+    if c.get("atr_pct", 1) > 1.5:
         return None
-    atr_pct = c.get("atr_pct", 1)
-    if atr_pct > 1.5:
+    if c.get("vol_ratio_15m", 0) < 1.5:
         return None
-    last = rows[-1]
-    upper = bb["upper"]
-    lower = bb["lower"]
-    # Пробой верхней или нижней полосы
-    if d == 1 and last.c > upper and last.c - upper > 0.05 * (upper - lower):
-        return {
-            "anchor": lower,
-            "level": upper,
-            "width": bb["width"],
-            "percent_b": bb.get("percent_b"),
-            "type": "squeeze_breakout",
-        }
-    if d == -1 and last.c < lower and lower - last.c > 0.05 * (upper - lower):
-        return {
-            "anchor": upper,
-            "level": lower,
-            "width": bb["width"],
-            "percent_b": bb.get("percent_b"),
-            "type": "squeeze_breakout",
-        }
-    return None
+    if (c.get("bias") or {}).get("1h") != d:
+        return None
+    if (c.get("adx_slope") or 0) <= 0:
+        return None
+    need = "bullish" if d == 1 else "bearish"
+    if ((c.get("rsi_macd") or {}).get("macd_15m_dir")) != need:
+        return None
+    atr15 = c.get("atr_15m") or 0
+    if atr15 <= 0:
+        return None
+
+    closes = [x.c for x in rows]
+
+    def bands(end):
+        sub = closes[end - 20:end]
+        mid = average(sub)
+        if mid <= 0:
+            return None
+        std = statistics.pstdev(sub)
+        upper = mid + 2 * std
+        lower = mid - 2 * std
+        return lower, upper, (upper - lower) / mid
+
+    n = len(closes)
+    series = []
+    for end in range(n - 6, n + 1):
+        item = bands(end)
+        if item is None:
+            return None
+        series.append(item)
+    if min(item[2] for item in series[:-1]) > 0.04:
+        return None
+    if series[-1][2] <= series[-3][2]:
+        return None
+
+    lower, upper, width = series[-1]
+    prev_lower, prev_upper, _prev_width = series[-2]
+    band = upper - lower
+    if band <= 0:
+        return None
+    last, prev = rows[-1], rows[-2]
+    if d == 1:
+        beyond = last.c - upper
+        if not (last.c > upper and prev.c > prev_upper and beyond > 0.05 * band):
+            return None
+        if beyond > 0.5 * atr15:
+            return None
+        anchor, level = lower, upper
+    else:
+        beyond = lower - last.c
+        if not (last.c < lower and prev.c < prev_lower and beyond > 0.05 * band):
+            return None
+        if beyond > 0.5 * atr15:
+            return None
+        anchor, level = upper, lower
+    return {
+        "anchor": anchor,
+        "level": level,
+        "width": round(width, 4),
+        "percent_b": bb.get("percent_b"),
+        "type": "squeeze_breakout",
+    }
 
 def find_setups(c, frames):
     result = []
@@ -3326,24 +3464,24 @@ def find_setups(c, frames):
         action = side_name(d)
         lt = c["ltf"][action]
         trends = c["bias"]
+        # Sweep3Candle до жёсткого фильтра 4h: свип часто идёт против 4h.
+        # 6h проверяется, если на 4h свип есть, но 5m не подтвердил.
+        for htf in ("4h", "6h"):
+            htf_rows = frames.get(htf, [])
+            sweep = liquidity_sweep_3candle(htf_rows, d)
+            if not sweep:
+                continue
+            lt5 = c.get("ltf_5m", {}).get(action, {})
+            if lt5.get("score", 0) >= 1:
+                add("Sweep3Candle", htf, d, sweep["entry"], sweep["sl"], 0, sweep)
+                break
+            reasons.append("WAIT_LTF_5M_SWEEP")
         if trends["4h"] == -d:
             reasons.append("BLOCKED_4H")
             continue
         if not lt["body"] or lt["score"] < 2:
             reasons.append("WAIT_LTF")
             continue
-        # Sweep3Candle на 4h и 6h — один раз на направление, вход подтверждается на 5m
-        if lt["micro_bos"]:
-            for htf in ("4h", "6h"):
-                htf_rows = frames.get(htf, [])
-                sweep = liquidity_sweep_3candle(htf_rows, d)
-                if sweep:
-                    lt5 = c.get("ltf_5m", {}).get(action, {})
-                    if lt5.get("score", 0) >= 2 and lt5.get("body"):
-                        add("Sweep3Candle", htf, d, sweep["entry"], sweep["sl"], atr15 * 0.2, sweep)
-                    else:
-                        reasons.append("WAIT_LTF_5M_SWEEP")
-                    break
         for tf in ("15m", "1h"):
             rows = frames[tf]
             if lt["micro_bos"]:
@@ -3449,6 +3587,8 @@ def rule_score(c, setup):
     rs = c.get("rs_4h")
     if rs is not None:
         score += 4 * sign(d * rs)
+    if setup["strategy"] == "Sweep3Candle" and trends["4h"] == -d:
+        score -= 4
     if setup["strategy"] == "SMC" and c["idm"][action]["unswept"]:
         score -= 8
     if setup["strategy"] == "SMC" and setup.get("evidence", {}).get("vwap_penalty"):
@@ -3531,6 +3671,16 @@ def rule_score(c, setup):
         score += 2
     elif val_act == "below_support" and d == 1:
         score -= 3
+    # Свечные паттерны: бонус если совпали с направлением, штраф если против.
+    pats = []
+    for tf_name in ("15m", "1h", "4h"):
+        pats.extend((c.get("candle_patterns") or {}).get(tf_name) or [])
+    aligned = sum(1 for item in pats if item.get("d") == d)
+    against = sum(1 for item in pats if item.get("d") == -d)
+    if aligned:
+        score += min(6, 2 * aligned)
+    if against:
+        score -= min(4, 2 * against)
     return max(0, min(100, int(score)))
 
 def derivatives_penalty(c, row):
@@ -3581,7 +3731,8 @@ def grade(c, row):
     gate(score >= C.MIN_SCORE, "BLOCKED_SCORE")
 
     trends = c["bias"]
-    gate(trends["4h"] != -d, "BLOCKED_4H")
+    if row.get("strategy") != "Sweep3Candle":
+        gate(trends["4h"] != -d, "BLOCKED_4H")
 
     if trends["1d"] == -d:
         aligned = all(trends[tf] == d for tf in ("12h", "6h", "4h", "1h"))
@@ -3600,7 +3751,11 @@ def grade(c, row):
     if btc1 is not None and C.BTC_CASCADE_PCT > 0:
         gate(d * btc1 > -C.BTC_CASCADE_PCT, "BLOCKED_BTC_CASCADE")
 
-    # Дополнительные жёсткие фильтры только для score < 85
+    # Squeeze не освобождается порогом 85: BTC и дивергенция 4h всегда.
+    if row.get("strategy") == "Squeeze":
+        gate(c["btc_bias"] != -d, "BLOCKED_BTC_TREND")
+        gate(c["div_4h"] != -d, "BLOCKED_DIVERGENCE")
+    # Остальные жёсткие фильтры только для score < 85
     if score >= 85:
         return row
 
@@ -3705,13 +3860,17 @@ def construct_plan(c, setup, meta):
     gate(entry > 0, "BLOCKED_BAD_ENTRY")
 
     atr15 = c["atr_15m"]
-    min_distance = max(1.2 * atr15, entry * C.MIN_STOP_PCT / 100)
+    is_sweep = setup["strategy"] == "Sweep3Candle"
+    min_distance = 0 if is_sweep else max(1.2 * atr15, entry * C.MIN_STOP_PCT / 100)
     structural_stop = setup["anchor"] - d * setup["buffer"]
-    stop = d * min(d * structural_stop, d * entry - min_distance)
+    if is_sweep:
+        stop = structural_stop
+    else:
+        stop = d * min(d * structural_stop, d * entry - min_distance)
     original_stop = stop
 
-    # Jitter (опционально)
-    if C.STOP_JITTER_ATR > 0:
+    # Jitter (опционально). Для Sweep3 стоп остаётся на фитиле C1.
+    if C.STOP_JITTER_ATR > 0 and not is_sweep:
         seed = f"{c['symbol']}:{c['bar_ts']}:{action}:{setup['strategy']}"
         jitter = random.Random(seed).uniform(0, C.STOP_JITTER_ATR) * atr15
         stop -= d * jitter
@@ -3729,7 +3888,8 @@ def construct_plan(c, setup, meta):
     gate(stop > 0 and d * (entry - stop) > 0, "BLOCKED_BAD_STOP")
     distance = abs(entry - stop)
     stop_pct = distance / entry * 100
-    gate(distance + entry * 1e-12 >= min_distance, "BLOCKED_STOP_TOO_TIGHT")
+    if not is_sweep:
+        gate(distance + entry * 1e-12 >= min_distance, "BLOCKED_STOP_TOO_TIGHT")
     gate(stop_pct <= C.MAX_STOP_PCT + 1e-10, "BLOCKED_STOP_TOO_WIDE")
 
     # Цели. Sweep3Candle: TP1 — противоположный фитиль первой свечи
@@ -4765,6 +4925,7 @@ def signal_message(row, c):
         f"Near: {c.get('market', {}).get('near_imbalance', '—')}\n"
         f"LTF: {lt['score']}/4\n"
         f"Объём 15m: ×{c['vol_ratio_15m']:.2f}\n"
+        f"Паттерны: {', '.join(p['name'] for tf in ('15m','1h','4h') for p in (c.get('candle_patterns') or {}).get(tf) or []) or '—'}\n"
         f"VWAP 24h: {fmt(c['vwap24'])}\n\n"
         f"BTC: {direction_name(c['btc_bias'])}\n"
         f"RS 1H / 4H: {fmt(c['rs_1h'])} / {fmt(c['rs_4h'])}\n"
