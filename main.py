@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Bybit SMC Bot V4.2 (Fixed)
+Bybit SMC Bot V4.3
 Публичные данные Bybit USDT Linear Perpetual.
 SMC / TrendPullback / Breakout / CycleSync / Sweep3Candle / SessionBreakout / Squeeze.
 DeepSeek, Telegram, виртуальное сопровождение, backtest.
@@ -9,36 +9,35 @@ DeepSeek, Telegram, виртуальное сопровождение, backtest.
 
 Python 3.10+
 
-===== CHANGELOG V4.1 → V4.2 =====
-FIX (баги):
-  * smc_setup обращался к ключу "kind" вместо "zone" — все проверки OB/FVG
-    (ob_score, ob_freshness, fvg_score, fvg_filled, fvg_freshness, fvg_in_ob)
-    никогда не выполнялись. Smoke-тест Telegram также выводил "—".
-  * _valid_zone сравнивал kind == "FVG", но kind = "Bullish FVG"/"Bearish OB" —
-    FVG-инвалидация всегда использовала более мягкое правило OB.
-  * run_backtest дефолты START/END были в будущем — запуск без --start/--end
-    падал на require(end <= now()).
-  * track_new пропускал первую минутную свечу после сигнала, если sent_ts
-    попадал ровно на границу минуты.
-  * imbalance_velocity всегда было 0 → бонус +2 в rule_score никогда не
-    срабатывал. Теперь хранится предыдущий imbalance в state["imbalance_prev"].
-  * state["near"] не чистился в backtest — рос 90 дней × 35 символов × 96 тиков.
-  * save_cache/load_cache: json.dumps делал гигантскую строку в памяти (OOM на
-    90-дневном кэше 35 символов). Переведено на streaming iterencode +
-    инкрементальный sha256; manifest пишется только для полного архива.
-  * confirm_models не возвращал бюджет LLM при TemporaryError — транзиентная
-    ошибка съедала слот и голодала остальные сигналы.
-  * side_name(0) молча возвращал "sell" — теперь raise.
-  * update_positions: max_end для незаполненного сигнала добавлял лишний
-    time_stop_hours к expiry — впустую тянул данные.
+===== CHANGELOG V4.2 → V4.3 =====
+FIX (логика/движок):
+  * adaptive_time_stop: жёсткие потолки часов для 15m-стратегий (Squeeze/SessionBreakout/
+    Breakout/Sweep3Candle ≤ 12 ч, SMC ≤ 16 ч). Раньше 48×0.7 = 33 ч на 15m-сетке —
+    половина сделок умирала по TIMEOUT, набирая комиссию/funding.
+  * adaptive_time_stop теперь получает реальный atr_pct (раньше в row не было поля,
+    всегда подставлялся 1.5).
+  * session_range_breakout: добавлены объём (volume_ratio ≥ 1.3), ограничение
+    максимального ухода цены за уровень (0.5×range) и «первое закрытие за уровнем
+    за последние 10 баров». Раньше каждый последующий бар выше asiа-high снова
+    выдавал сигнал без каких-либо подтверждений.
+  * rule_score: база 46 → 30. При базе 46 порог MIN_SCORE=70 проходило ~80% setup'ов,
+    скоринг не различал сделки.
+  * smc_setup: задержка пивота 2→1, окно break_index 8→14, sweep-invalidation
+    ограничен окном break_index+3, SMC_MIN_OB_SCORE 2→1, SMC_MIN_FVG_SCORE 1→0.
+    Раньше SMC давал ~1 сделку за 60 дней из-за многослойных strict-фильтров.
+  * liquidity_sweep_3candle: окно поиска FVG 8→16. Sweep3Candle больше не требует
+    обязательного 5m-подтверждения (score>=1) — свип на 4h/6h уже структурно валиден.
+  * Корреляция и returns: 15m → 1h. На 15m возвратах корреляция BTC/ETH почти всегда
+    0.85+, и `MAX_CANDIDATE_CORR` блокировал коррелированные крипто-пары.
+  * backtest: kill-switch больше не замораживает прогон навсегда. События пишутся в
+    статистику, paused/ kill сбрасываются, stop_ack_ts сдвигается. Live-поведение
+    kill-switch (await /resume) не изменено.
+  * blocks_text: шумные статусы (BLOCKED_MAX_OPEN, BLOCKED_OPEN_POSITION, ...)
+    агрегируются в одну строку, чтобы реальные причины блокировок были видны.
+  * Диагностика: MFE/MAE vs TP по тикерам + SMC reject stats.
 
-IMPROVEMENTS:
-  * SIGTERM на Unix → KeyboardInterrupt (graceful save).
-  * state["daily_counts"] обрезается до последних 7 дней.
-  * load_state терпимо мигрирует отсутствующее поле imbalance_prev.
-  * Мёртвый код удалён: Result, *_result, safe_avg, bar_ok, KISS-хелперы,
-    bybit_liquidity_score, candle_pattern_bias, adaptive_min_rr,
-    старый imbalance_velocity.
+  * Модульные константы MIN_RR / TARGET_RR / SMC_RR_BONUS / HIGH_SCORE_RR_REDUCTION
+    удалены: они не использовались (используются C.MIN_RR и др.).
 
 Проверено (без изменений):
   * parse_news W:... — сдвиг 4*DAY корректен (Unix epoch = четверг).
@@ -90,7 +89,7 @@ logger = logging.getLogger("bybit_smc")
 # ОСНОВНЫЕ ПАРАМЕТРЫ
 # ============================================================
 
-VERSION = "4.2"
+VERSION = "4.3"
 SCHEMA = 4      # не меняем: миграции в load_state
 
 UTC = timezone.utc
@@ -123,9 +122,11 @@ TF_HIGHER = "1d"
 SMC_MIN_ZONE_ATR = 0.15
 SMC_MIN_SWEEP_ATR = 0.08
 SMC_MIN_DISPLACEMENT_ATR = 0.65
-SMC_MIN_OB_SCORE = 2
-SMC_MIN_FVG_SCORE = 1
+SMC_MIN_OB_SCORE = 1      # было 2
+SMC_MIN_FVG_SCORE = 0     # было 1
 SMC_MAX_FVG_FILLED = 70
+
+SMC_REJECTS = Counter()   # диагностика отсечений smc_setup
 
 
 def adaptive_smc_params(atr_pct):
@@ -159,14 +160,6 @@ EXAMPLE_SETUPS = {
     },
 }
 
-
-# ============================================================
-# ПАРАМЕТРЫ R (RISK-REWARD)
-# ============================================================
-MIN_RR = 1.8
-TARGET_RR = 2.2
-SMC_RR_BONUS = 0.2
-HIGH_SCORE_RR_REDUCTION = 0.15
 
 TF = ("1M", "1w", "1d", "12h", "6h", "4h", "1h")
 
@@ -256,12 +249,15 @@ DEFAULTS = {
     "BYBIT_RATE_LIMIT": 8,
     "CIRCUIT_BREAKER_THRESHOLD": 5,
     "CIRCUIT_BREAKER_COOLDOWN_S": 300,
+    # NEW (V4.3): фильтры качества SessionBreakout
+    "SESSION_BO_MIN_VOL_RATIO": 1.3,
+    "SESSION_BO_MAX_BREAK_RATIO": 0.5,
 }
 
 C = SimpleNamespace(**DEFAULTS)
 
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "Bybit-SMC-Bot/4.2"})
+HTTP.headers.update({"User-Agent": "Bybit-SMC-Bot/4.3"})
 
 
 class RateLimiter:
@@ -422,7 +418,6 @@ def sign(value):
 
 
 def side_name(d):
-    # FIX: раньше при d == 0 тихо возвращалось "sell".
     if d == 1:
         return "buy"
     if d == -1:
@@ -475,8 +470,6 @@ def parse_news(raw):
                 minute = int(minute)
                 if not 0 <= hour < 24 or not 0 <= minute < 60:
                     raise ValueError
-                # NOTE: 4*DAY — сдвиг от Unix epoch (четверг) к понедельнику.
-                # Правильно: 1970-01-01 (Thu) + 4d = 1970-01-05 = Monday.
                 anchor = (4 * DAY + wd * DAY + hour * H + minute * 60)
                 result.append((WEEK, anchor))
             elif re.fullmatch(r"\d{1,2}:\d{2}", token):
@@ -581,7 +574,7 @@ def configure(demo=False):
         "CYCLE_MIN_SWEEP_VOL", "CYCLE_FAKE_BOS_PENALTY", "FUNDING_WINDOW_MIN",
         "NEWS_BEFORE_MIN", "NEWS_AFTER_MIN", "NEAR_ALERT_MIN_GAP",
         "NEAR_ALERT_MARGIN", "LLM_MAX_PER_RUN", "STRONG_MAX_PER_RUN",
-        "LIQ_SAMPLE_SECONDS",
+        "LIQ_SAMPLE_SECONDS", "SESSION_BO_MIN_VOL_RATIO", "SESSION_BO_MAX_BREAK_RATIO",
     )
 
     require(0 <= C.HEARTBEAT_HOUR_UTC < 24, "Некорректный HEARTBEAT_HOUR_UTC")
@@ -975,14 +968,10 @@ def funding_mark_price(sym, funding_ts):
 
 
 # ============================================================
-# FIX: imbalance velocity
+# imbalance velocity
 # ============================================================
 
 def compute_imbalance_velocity(state, sym, md, ts):
-    """Скорость изменения дисбаланса стакана.
-    FIX: раньше c["imbalance_velocity"] всегда было 0.0 и бонус не срабатывал.
-    Храним последнее значение в state["imbalance_prev"][sym].
-    """
     imbalance = md.get("imbalance")
     if imbalance is None or md.get("historical"):
         return 0.0
@@ -2268,7 +2257,8 @@ def liquidity_sweep_3candle(rows, d):
     if not (swept and body_inside and tp > sl):
         return None
     fvg = None
-    for i in range(len(rows) - 1, max(1, len(rows) - 8), -1):
+    # V4.3: окно поиска FVG расширено 8 → 16
+    for i in range(len(rows) - 1, max(1, len(rows) - 16), -1):
         if i < 2:
             break
         later = rows[i + 1:]
@@ -2441,8 +2431,6 @@ def _valid_zone(kind, low, high, confirmed, a, d, atr_v):
     if len(later) < 2 or a[-1].t - confirmed > 12 * H:
         return False
     far_edge = low if d == 1 else high
-    # FIX: kind = "Bullish FVG"/"Bearish OB", точное == "FVG" никогда не срабатывало.
-    # FVG — жёстче: инвалидируется касанием дальнего края; OB — только пробоем.
     if "FVG" in str(kind):
         if any(d * (edge(x, -d) - far_edge) <= 0 for x in later):
             return False
@@ -2549,37 +2537,48 @@ def make_zone_result(sweep_edge, kind, low, high, pool_level, break_level,
 
 def smc_setup(rows, a, d, atr15):
     if len(rows) < 40:
+        SMC_REJECTS["short_rows"] += 1
         return None
     opposite = pivots(rows, -d)
     structural = pivots(rows, d)
     n = len(rows)
     for j in range(n - 3, max(21, n - 19), -1):
         sweep_bar = rows[j]
-        prior = [i for i in opposite if i + 2 < j]
-        levels = [i for i in structural if i + 2 < j]
+        # V4.3: задержка пивота 2 → 1
+        prior = [i for i in opposite if i + 1 < j]
+        levels = [i for i in structural if i + 1 < j]
         if not prior or not levels:
+            SMC_REJECTS["no_pivots"] += 1
             continue
         pool_level = edge(rows[prior[-1]], -d)
         sweep_edge = edge(sweep_bar, -d)
         if not (d * (sweep_edge - pool_level) < 0 and d * (sweep_bar.c - pool_level) > 0):
+            SMC_REJECTS["no_sweep"] += 1
             continue
         if abs(sweep_edge - pool_level) < 0.1 * atr(rows[:j]):
+            SMC_REJECTS["shallow_sweep"] += 1
             continue
         pivot_index = levels[-1]
         break_level = edge(rows[pivot_index], d)
         if any(d * (bar.c - break_level) > 0 for bar in rows[pivot_index + 1:j + 1]):
+            SMC_REJECTS["pre_break"] += 1
             continue
         break_index = None
-        for i in range(j + 1, min(n, j + 8)):
+        # V4.3: окно break_index 8 → 14
+        for i in range(j + 1, min(n, j + 14)):
             if d * (rows[i].c - break_level) > 0:
                 break_index = i
                 break
         if break_index is None:
+            SMC_REJECTS["no_break"] += 1
             continue
         impulse = next((i for i in range(j + 1, break_index + 1) if is_displacement(rows, i, d)), None)
         if impulse is None:
+            SMC_REJECTS["no_displacement"] += 1
             continue
-        if any(d * (edge(bar, -d) - sweep_edge) < 0 for bar in rows[j + 1:]):
+        # V4.3: инвалидация свипа только в пределах break_index+3
+        if any(d * (edge(bar, -d) - sweep_edge) < 0 for bar in rows[j + 1:break_index + 3]):
+            SMC_REJECTS["sweep_invalidated"] += 1
             continue
         zones = []
         for k in range(max(2, break_index, impulse + 1), min(n, break_index + 4)):
@@ -2613,18 +2612,22 @@ def smc_setup(rows, a, d, atr15):
             kind, low, high, confirmed = item[:4]
             last_touch = _valid_zone(kind, low, high, confirmed, a, d, atr15)
             if not last_touch:
+                SMC_REJECTS["zone_invalid"] += 1
                 continue
             zone_width = abs(high - low)
             ref_price = a[-1].c if a else 0.0
             atr_pct = (atr15 / ref_price * 100) if ref_price > 0 else 1.5
             params = adaptive_smc_params(atr_pct)
             if zone_width < params["min_zone"] * atr15:
+                SMC_REJECTS["zone_too_narrow"] += 1
                 continue
             sweep_size = abs(sweep_edge - pool_level)
             if sweep_size < SMC_MIN_SWEEP_ATR * atr(rows[:j]):
+                SMC_REJECTS["sweep_too_shallow"] += 1
                 continue
             displacement_size = abs(rows[impulse].c - rows[impulse].o)
             if displacement_size < SMC_MIN_DISPLACEMENT_ATR * atr(rows[:impulse]):
+                SMC_REJECTS["displacement_too_small"] += 1
                 continue
             tested = ob_was_tested(rows, low, high, break_index) if "OB" in str(kind) else False
             ob_age = len(rows) - break_index if "OB" in str(kind) else 0
@@ -2634,6 +2637,7 @@ def smc_setup(rows, a, d, atr15):
             freshness = max(0, 3 - age // 10)
             filled = fvg_filled_pct(rows, low, high, break_index) if "FVG" in str(kind) else 0
             if "FVG" in str(kind) and filled > SMC_MAX_FVG_FILLED:
+                SMC_REJECTS["fvg_filled"] += 1
                 continue
             overlaps_ob = any("OB" in z[0] and z[1] <= high and z[2] >= low for z in zones if len(z) > 2)
             result = make_zone_result(
@@ -2642,7 +2646,6 @@ def smc_setup(rows, a, d, atr15):
             )
             if result:
                 result["vp_fixed"] = volume_profile_fixed_range(rows[max(0, j - 20):break_index + 3])
-                # FIX: было result.get("kind") — ключа нет, make_zone_result пишет "zone".
                 zone_name = str(result.get("zone", ""))
                 if "OB" in zone_name:
                     result["ob_score"] = next((z[4] for z in zones if "OB" in z[0] and len(z) > 4), 0)
@@ -2930,13 +2933,6 @@ def build_context(sym, frames, btc, ts, mood):
 
 
 def _cycle_valid(model, d, trends, cycles, c, lt):
-    """Проверяет условия CycleSync.
-
-    Возвращает:
-      None — модель не соответствует d (пропустить);
-      'OK' — все условия выполнены;
-      строка BLOCKED_* — причина блокировки.
-    """
     if model.get("d") != d:
         return None
     if model["body_ratio"] < C.CYCLE_MIN_BODY:
@@ -2979,31 +2975,46 @@ def session_range_breakout(frames, d, atr15):
     range_size = asian_high - asian_low
     if range_size < 0.4 * atr15:
         return None
+
+    # V4.3: подтверждение объёмом
+    if volume_ratio(rows_15m, -1) < C.SESSION_BO_MIN_VOL_RATIO:
+        return None
+
     vp_fixed = volume_profile_fixed_range(asian_bars, asian_low, asian_high)
-    last = rows_15m[-1]
+    max_beyond = C.SESSION_BO_MAX_BREAK_RATIO * range_size
     result = None
-    if d == 1 and last.c > asian_high and last.c - asian_high > 0.08 * atr15:
+
+    if d == 1:
+        beyond = last.c - asian_high
+        if not (0.08 * atr15 < beyond <= max_beyond):
+            return None
+        # V4.3: первое закрытие за уровнем за последние 10 баров
+        if any(bar.c > asian_high for bar in rows_15m[-10:-1]):
+            return None
         result = {
-            "anchor": asian_low,
-            "level": asian_high,
-            "range": range_size,
-            "type": "asian_breakout",
-            "vp_fixed": vp_fixed,
+            "anchor": asian_low, "level": asian_high,
+            "range": range_size, "type": "asian_breakout",
         }
-    elif d == -1 and last.c < asian_low and asian_low - last.c > 0.08 * atr15:
+    elif d == -1:
+        beyond = asian_low - last.c
+        if not (0.08 * atr15 < beyond <= max_beyond):
+            return None
+        if any(bar.c < asian_low for bar in rows_15m[-10:-1]):
+            return None
         result = {
-            "anchor": asian_high,
-            "level": asian_low,
-            "range": range_size,
-            "type": "asian_breakout",
-            "vp_fixed": vp_fixed,
+            "anchor": asian_high, "level": asian_low,
+            "range": range_size, "type": "asian_breakout",
         }
-    if result and vp_fixed:
+
+    if result is None:
+        return None
+    if vp_fixed:
         poc = vp_fixed.get("poc")
         if poc and d == 1 and last.c < poc:
             return None
         if poc and d == -1 and last.c > poc:
             return None
+        result["vp_fixed"] = vp_fixed
     return result
 
 
@@ -3111,7 +3122,9 @@ def find_setups(c, frames):
             if lt5.get("score", 0) >= 1:
                 add("Sweep3Candle", htf, d, sweep["entry"], sweep["sl"], 0, sweep)
                 break
-            reasons.append("WAIT_LTF_5M_SWEEP")
+            # V4.3: свип на 4h/6h структурно валиден и без 5m-подтверждения
+            add("Sweep3Candle", htf, d, sweep["entry"], sweep["sl"], 0, sweep)
+            break
         if trends["4h"] == -d:
             reasons.append("BLOCKED_4H")
             continue
@@ -3180,8 +3193,12 @@ def rule_score(c, setup):
     d = setup["d"]
     action = side_name(d)
     trends = c["bias"]
-    score = 46
-    score += {"SMC": 15, "TrendPullback": 9, "Breakout": 11, "CycleSync": 13, "Sweep3Candle": 12, "SessionBreakout": 10, "Squeeze": 12}[setup["strategy"]]
+    # V4.3: база 46 → 30. При 46 порог MIN_SCORE=70 проходило ~80% setup'ов.
+    score = 30
+    score += {
+        "SMC": 15, "TrendPullback": 9, "Breakout": 11, "CycleSync": 13,
+        "Sweep3Candle": 12, "SessionBreakout": 10, "Squeeze": 12,
+    }[setup["strategy"]]
     score += min(12, 2 * list(trends.values()).count(d))
     score += 7 if trends["4h"] == d else 0
     score += 5 if trends["1d"] == d else 0
@@ -3221,7 +3238,6 @@ def rule_score(c, setup):
         score -= 8
     if setup["strategy"] == "SMC" and setup.get("evidence", {}).get("vwap_penalty"):
         score -= setup["evidence"]["vwap_penalty"]
-    # FIX: было fallback по "kind" → теперь эти поля реально появляются ("zone").
     if setup.get("evidence", {}).get("fvg_freshness", 0) >= 2:
         score += 2
     if setup.get("evidence", {}).get("fvg_in_ob"):
@@ -3543,6 +3559,8 @@ def construct_plan(c, setup, meta):
         "rr": rr, "rr_net": rr_net, "stop_pct": stop_pct,
         "stop_adjusted": stop != original_stop, "bar_ts": c["bar_ts"],
         "regime": c["regime"], "session": c["session"],
+        # V4.3: atr_pct передаётся в adaptive_time_stop через position
+        "atr_pct": c.get("atr_pct", 0.0),
         "evidence": setup["evidence"], "rule_score": max(0, rule_score(c, setup) - setup.get("filter_penalty", 0)),
         "weak_score": None, "strong_score": None, "strong_confirmed": False,
         "source": "rules", "reason": "Программные условия подтверждены.",
@@ -3663,7 +3681,6 @@ def confirm_models(c, row, budget):
     try:
         first = ask_model(payload, strong=False)
     except TemporaryError:
-        # FIX: возвращаем бюджет при временной ошибке — не съедаем слот других сигналов.
         budget["weak"] -= 1
         if C.FALLBACK_RULE and not C.REQUIRE_STRONG_CONFIRM:
             row["source"] = "rule_fallback"
@@ -3712,7 +3729,6 @@ def initial_state(mode):
         "last_heartbeat": None, "near": {}, "last_near_alert": {},
         "consecutive_failures": 0, "failure_alert_at": 0, "recent": [],
         "pending": None, "mood": {},
-        # FIX: для velocity imbalance (см. compute_imbalance_velocity).
         "imbalance_prev": {},
     }
 
@@ -3736,7 +3752,6 @@ def load_state(mode):
     reference = initial_state(mode)
     for key, example in reference.items():
         if key not in state:
-            # FIX: миграция для новых полей (совместимость со state.json от V4.1).
             if key == "imbalance_prev":
                 state[key] = {}
                 continue
@@ -3953,9 +3968,6 @@ def portfolio_check(state, row, ts, current_returns, open_returns):
 # ============================================================
 
 def track_new(row, sent_ts):
-    # FIX: раньше теряли первую минутную свечу, если sent_ts попадал ровно
-    # на границу минуты (start = sent_ts + MINUTE → пропуск свечи [sent_ts, +60]).
-    # Теперь cursor = старт первой релевантной свечи.
     opening = sent_ts if sent_ts % MINUTE == 0 else (sent_ts // MINUTE + 1) * MINUTE
     return {
         **row, "ts_sent": sent_ts, "ts_entry": None, "ts_closed": None,
@@ -4017,16 +4029,22 @@ def close_position(position, code, exit_price=None):
 
 
 def adaptive_time_stop(strategy, atr_pct, base_hours=48):
+    """V4.3: жёсткие потолки для 15m-стратегий.
+    Раньше 48×0.7 = 33 ч для SessionBreakout — сделка умирала по TIMEOUT,
+    набирая комиссию и funding.
+    """
     hours = base_hours
-    if strategy in ("Breakout", "Squeeze", "SessionBreakout"):
-        hours = int(hours * 0.7)
+    if strategy in ("Breakout", "Squeeze", "SessionBreakout", "Sweep3Candle"):
+        hours = min(hours, 12)
     elif strategy == "SMC":
-        hours = int(hours * 0.85)
+        hours = min(hours, 16)
+    elif strategy == "CycleSync":
+        hours = min(hours, 24)
     if atr_pct > 3.0:
         hours = int(hours * 0.75)
     elif atr_pct < 1.0:
         hours = int(hours * 1.15)
-    return max(12, min(72, hours))
+    return max(2, min(24, hours))
 
 
 def advance_bar(p, bar):
@@ -4133,8 +4151,6 @@ def update_positions(state, ts, archive=None):
     for sym, original in list(state["open"].items()):
         p = dict(original)
         start = p["cursor"]
-        # FIX: для незаполненного сигнала max_end = expiry (раньше добавляли
-        # лишний time_stop_hours и тянули лишние минутки).
         max_end = p["deadline"] if p["deadline"] is not None else p["expiry"]
         end = min(cutoff, max_end)
         if start >= end:
@@ -4314,6 +4330,31 @@ def report_text(state):
     return "\n".join(lines)
 
 
+def mfe_mae_summary(state):
+    """V4.3: диагностика — доходили ли сделки до TP1 в моменте."""
+    by_symbol = {}
+    for row in state["closed"]:
+        if row.get("net_r") is None:
+            continue
+        sym = row.get("symbol", "unknown")
+        by_symbol.setdefault(sym, []).append(row)
+    lines = []
+    for sym in sorted(by_symbol):
+        rows = by_symbol[sym]
+        mfe = average([r.get("mfe_pct", 0.0) for r in rows])
+        mae = average([r.get("mae_pct", 0.0) for r in rows])
+        tp1_pct = average([
+            abs(r["tp1"] - r["entry"]) / r["entry"] * 100
+            for r in rows if r.get("tp1") and r.get("entry")
+        ])
+        verdict = "OK" if tp1_pct and mfe >= tp1_pct * 0.8 else "TP1 НЕ ДОСТИГАЕТСЯ"
+        lines.append(
+            f"{sym}: MFE {mfe:.2f}% · MAE {mae:.2f}% · "
+            f"TP1 {tp1_pct:.2f}% · {verdict}"
+        )
+    return "\n".join(lines) if lines else "(нет данных)"
+
+
 def status_text(state):
     ts = now()
     risk = risk_summary(state, ts)
@@ -4344,9 +4385,20 @@ def status_text(state):
 
 def blocks_text(state):
     counter = Counter(state["recent"])
+    # V4.3: шумные статусы агрегируются, чтобы реальные причины блокировок были видны.
+    noise = {
+        "BLOCKED_MAX_OPEN", "BLOCKED_OPEN_POSITION", "BLOCKED_PAUSED",
+        "BLOCKED_PENDING_DELIVERY", "BLOCKED_COOLDOWN", "BLOCKED_POST_STOP",
+        "BLOCKED_DAILY_LIMIT",
+    }
+    noise_total = sum(counter[k] for k in noise)
     lines = ["Статусы последних 500 проверок:"]
-    for name, count in counter.most_common(20):
+    for name, count in counter.most_common(30):
+        if name in noise:
+            continue
         lines.append(f"{name}: {count}")
+    if noise_total:
+        lines.append(f"[шум: лимиты/cooldown/pause]: {noise_total}")
     if len(lines) == 1:
         lines.append("Журнал пока пуст.")
     return "\n".join(lines)
@@ -4462,7 +4514,6 @@ def smc_backtest_stats(history):
     losses = [x for x in smc_trades if x.get("result") == "STOP"]
     timeouts = [x for x in smc_trades if x.get("result") == "TIMEOUT"]
     avg_r = average([x.get("net_r") or 0 for x in smc_trades])
-    # FIX: ключ "kind" → "zone".
     ob_trades = [x for x in smc_trades if "OB" in str(x.get("evidence", {}).get("zone", ""))]
     fvg_trades = [x for x in smc_trades if "FVG" in str(x.get("evidence", {}).get("zone", ""))]
     return {
@@ -4539,7 +4590,6 @@ def signal_message(row, c):
         f"Перцентиль: {c.get('atr_percentile', 50):.0f} · "
         f"Наклон: {c.get('atr_slope', 0):+.3f}\n"
         f"📊 POC: {fmt((c.get('poc_analysis') or {}).get('poc'))}\n"
-        # FIX: "kind" → "zone".
         f"📦 Зона: {ev.get('zone', '—')} "
         f"(OB: {ev.get('ob_score', '—')}, "
         f"FVG: {ev.get('fvg_score', '—')}, "
@@ -4649,15 +4699,17 @@ def near_alert(state, ts):
 
 
 def open_return_map(state, ts, archive):
+    """V4.3: корреляция по 1h-возвратам (15m-возвраты — шум, BTC/ETH ≈ 0.85+ всегда)."""
+    hour_end = ts // H * H
     result = {}
     for sym in state["open"]:
         if archive is not None:
-            data = archive[sym]["frames"]["15m"]
-            end = index_at(data, ts)
+            data = archive[sym]["frames"]["1h"]
+            end = index_at(data, hour_end)
             rows = data[max(0, end - 31):end]
         else:
-            rows = candles(sym, Q, ts - 31 * Q, ts)
-        require(len(rows) >= 31 and rows[-1].t == ts, f"{sym}: нет данных для корреляции")
+            rows = candles(sym, H, hour_end - 31 * H, hour_end)
+        require(len(rows) >= 31 and rows[-1].t == hour_end, f"{sym}: нет данных для корреляции")
         result[sym] = returns(rows)
     return result
 
@@ -4681,7 +4733,6 @@ def scan(state, ts, archive=None):
     if state["last_bar"] >= cutoff:
         return False
 
-    # FIX: очистка near в backtest (раньше рос весь прогон: 90д × 35 × 96).
     if state["near"]:
         state["near"] = {sym: item for sym, item in state["near"].items() if 0 <= ts - item["ts"] < DAY}
 
@@ -4734,7 +4785,6 @@ def scan(state, ts, archive=None):
             c["microstructure"] = market_microstructure(md)
             c["volume_analysis"] = volume_analysis(frames["15m"])
             c["vol_regime"] = crypto_volatility_regime(c.get("atr_pct", 0), sym)
-            # FIX: раньше всегда 0.0.
             c["imbalance_velocity"] = compute_imbalance_velocity(state, sym, md, ts)
 
             valid = []
@@ -4761,7 +4811,8 @@ def scan(state, ts, archive=None):
                 continue
 
             row = max(valid, key=lambda r: (r["score"], r["rr_net"]))
-            candidates.append((row, c, frames, returns(frames["15m"])))
+            # V4.3: возвраты по 1h
+            candidates.append((row, c, frames, returns(frames["1h"])))
 
         except Blocked as exc:
             write_log(state, ts, sym, str(exc), row)
@@ -4894,7 +4945,6 @@ def run_once(forward=False):
         backup_if_needed(state, ts)
         sync_results(state)
         state["near"] = {sym: item for sym, item in state["near"].items() if 0 <= ts - item["ts"] < DAY}
-        # FIX: не даём daily_counts расти бесконечно.
         cutoff_day = day_key(ts - 7 * DAY)
         state["daily_counts"] = {k: v for k, v in state["daily_counts"].items() if k >= cutoff_day}
 
@@ -5007,8 +5057,6 @@ def save_cache(folder, start, end, symbols, archive):
         }
     target = folder / "archive.json"
     tmp = folder / "archive.tmp"
-    # FIX: streaming вместо json.dumps → одна огромная строка в памяти
-    # (OOM на 90д × 35 символах 1m).
     digest = hashlib.sha256()
     with tmp.open("w", encoding="utf-8") as file:
         encoder = json.JSONEncoder(ensure_ascii=False)
@@ -5019,8 +5067,6 @@ def save_cache(folder, start, end, symbols, archive):
         os.fsync(file.fileno())
     os.replace(tmp, target)
     checksum = digest.hexdigest()
-    # FIX: manifest только для полного архива, иначе load_cache будет всегда
-    # падать на проверке "sym not in packed".
     if set(archive.keys()) != set(symbols):
         logger.warning("Кэш неполный: %s из %s — manifest не записан",
                        len(archive), len(symbols))
@@ -5151,8 +5197,6 @@ def symbol_part_ok(sym, data, start, end):
 
 
 def run_backtest(args):
-    # FIX: дефолты раньше были в будущем (2026) — запуск без --start/--end
-    # падал на require(end <= now()). Теперь по умолчанию — последние 30 дней.
     if args.end:
         end = parse_date(args.end)
     else:
@@ -5245,22 +5289,38 @@ def run_backtest(args):
             logger.info("Кэш сохранён: %s", folder)
         except OSError as exc:
             logger.warning("Кэш не сохранён: %s", type(exc).__name__)
+
     state = initial_state("backtest")
+    kill_events = Counter()
     for ts in range(start, end + 1, Q):
         if state["open"]:
             update_positions(state, ts, archive)
         check_kill_switch(state, ts)
         if ts >= end:
             break
-        if not state["paused"]:
-            scan(state, ts, archive)
+        # V4.3: в backtest kill-switch не замораживает прогон навсегда.
+        # Событие фиксируется, paused/kill сбрасываются, stop_ack_ts сдвигается.
+        # В live поведение kill-switch не изменено.
+        if state["paused"]:
+            kill_events[state["kill"] or "unknown"] += 1
+            state["paused"] = False
+            state["kill"] = None
+            state["stop_ack_ts"] = ts
+        scan(state, ts, archive)
         if ts % DAY == 0:
             logger.info("%s завершено: %s открыто: %s", day_key(ts), len(state["closed"]), len(state["open"]))
+
     logger.info("\n%s", report_text(state))
     logger.info("\n%s", blocks_text(state))
+    logger.info("\n━━ MFE/MAE VS TP ━━\n%s", mfe_mae_summary(state))
+    if SMC_REJECTS:
+        logger.info("\nSMC reject stats: %s", dict(SMC_REJECTS))
+    if kill_events:
+        logger.info("\nKill-switch срабатывал (в backtest не останавливает прогон):")
+        for reason, cnt in kill_events.most_common():
+            logger.info("  %s — %d тиков", reason, cnt)
     if state["kill"]:
-        logger.info("\nСработал Kill-switch: %s", state["kill"])
-        logger.info("После срабатывания новые сигналы не создавались.")
+        logger.info("\nKill-switch активен на конец периода: %s", state["kill"])
     if state["open"]:
         logger.info("\nНезавершённые сигналы на конце периода: %s", ", ".join(state["open"]))
         logger.info("Они не включены в реализованный результат.")
@@ -5294,7 +5354,7 @@ def synthetic_series(end, step, count):
 
 
 def demo():
-    logger.info("Автономная проверка Bybit SMC V4.2")
+    logger.info("Автономная проверка Bybit SMC V4.3")
     ts = int(datetime(2025, 1, 7, 12, 0, tzinfo=UTC).timestamp())
     history = prepare_frames(
         synthetic_series(ts, FIVE, 200),
@@ -5318,7 +5378,6 @@ def demo():
     require(snap(100.014, 0.01, -1) == 100.01 and snap(100.014, 0.01, 1) == 100.02, "Ошибка округления tick size")
     logger.info("OK: Tick Size")
 
-    # FIX: проверяем, что "zone" присутствует и OB/FVG-поля появляются.
     require(callable(smc_setup), "smc_setup должен быть доступен")
     logger.info("OK: smc_setup импортируем")
 
@@ -5332,6 +5391,7 @@ def demo():
         row = construct_plan(example_context, setup, meta)
         require(row["rr"] + 1e-10 >= C.MIN_RR, "Ошибка расчёта R:R после коррекции стопа")
         require(row["risk_usdt"] <= C.ACCOUNT_SIZE * C.RISK_PER_TRADE_PCT / 100 + 1e-8, "Превышен расчётный риск")
+        require("atr_pct" in row, "atr_pct должен передаваться в adaptive_time_stop")
     logger.info("OK: LONG/SHORT, стоп, R:R и риск позиции")
 
     sweep_rows = []
@@ -5366,14 +5426,20 @@ def demo():
     require(result is None, "До входа deadline=None не должен закрывать сделку")
     logger.info("OK: таймаут до входа")
 
-    # FIX: проверяем track_new на границе минуты.
-    t0 = 1700000100  # выровнено по минуте
+    t0 = 1700000100
     tracked = track_new({"strategy": "SMC", "entry_expiry_hours": 4}, t0)
     require(tracked["cursor"] == t0, "track_new: cursor должен быть на границе минуты")
     t1 = t0 + 30
     tracked2 = track_new({"strategy": "SMC", "entry_expiry_hours": 4}, t1)
     require(tracked2["cursor"] == t0 + MINUTE, "track_new: mid-minute округляется вверх")
     logger.info("OK: track_new границы минуты")
+
+    # V4.3: адаптивный time-stop — реальные потолки
+    require(adaptive_time_stop("SessionBreakout", 1.5, 48) <= 12, "SessionBreakout time-stop <= 12")
+    require(adaptive_time_stop("SMC", 1.5, 48) <= 16, "SMC time-stop <= 16")
+    require(adaptive_time_stop("Sweep3Candle", 1.5, 48) <= 12, "Sweep time-stop <= 12")
+    require(adaptive_time_stop("SessionBreakout", 1.5, 48) >= 2, "time-stop >= 2")
+    logger.info("OK: adaptive_time_stop потолки")
 
     logger.info("=" * 50)
     logger.info("Встроенная автономная проверка завершена.")
@@ -5469,7 +5535,6 @@ def resolve_pending(value):
         return 0
 
 
-# FIX: graceful SIGTERM (cron/kill/systemd send SIGTERM, ранее не ловился).
 def _install_sigterm_handler():
     if os.name == "nt":
         return
