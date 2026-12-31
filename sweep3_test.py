@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# sweep3_simple.py — Sweep3Candle 1:1 с логикой основного бота (только HTF, без 5m-слоя)
-import argparse, csv, json, time
+# sweep3_test.py — Sweep3Candle 1:1 с логикой основного бота + кэш минутных свечей
+import argparse, csv, json, os, time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -16,6 +16,9 @@ HTF_LIST = ("4h", "6h", "12h", "1d")
 HTF_STEP = {"4h": 4*H, "6h": 6*H, "12h": 12*H, "1d": DAY}
 HTF_INTERVAL = {"4h": "240", "6h": "360", "12h": "720", "1d": "D"}
 
+CACHE_DIR = Path(os.environ.get("SWEEP3_CACHE", str(Path.home() / ".cache" / "sweep3")))
+CACHE_SCHEMA = 1
+
 def now(): return int(time.time())
 def iso(ts): return datetime.fromtimestamp(ts, UTC).isoformat() if ts else None
 def side_name(d): return "buy" if d == 1 else "sell"
@@ -25,8 +28,8 @@ def http_get(path, params, attempts=3):
     last = None
     for i in range(attempts):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "sweep3-simple/1"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            req = urllib.request.Request(url, headers={"User-Agent": "sweep3-test/1"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 data = json.loads(resp.read().decode())
             if data.get("retCode") != 0:
                 raise RuntimeError("Bybit retCode=%s" % data.get("retCode"))
@@ -39,6 +42,9 @@ class Bar:
     __slots__ = ("t", "o", "h", "l", "c", "v", "turnover")
     def __init__(self, t, o, h, l, c, v, turnover):
         self.t = t; self.o = o; self.h = h; self.l = l; self.c = c; self.v = v; self.turnover = turnover
+
+def _bar_to_tuple(b): return [b.t, b.o, b.h, b.l, b.c, b.v, b.turnover]
+def _tuple_to_bar(row): return Bar(*row)
 
 def fetch_candles(symbol, interval, step_sec, start, end):
     out = {}
@@ -67,6 +73,55 @@ def fetch_candles(symbol, interval, step_sec, start, end):
         right = left
     return [out[k] for k in sorted(out)]
 
+def cache_path(symbol, start, end):
+    return CACHE_DIR / ("%s_%d_%d.json" % (symbol, start, end))
+
+def load_cache_minutes(symbol, start, end):
+    p = cache_path(symbol, start, end)
+    if not p.exists():
+        return None
+    try:
+        payload = json.loads(p.read_text(encoding="utf-8"))
+        if payload.get("schema") != CACHE_SCHEMA: return None
+        if payload.get("symbol") != symbol: return None
+        if payload.get("start") != start or payload.get("end") != end: return None
+        rows = payload.get("bars") or []
+        if not rows: return None
+        return [_tuple_to_bar(r) for r in rows]
+    except (OSError, ValueError, TypeError):
+        return None
+
+def save_cache_minutes(symbol, start, end, bars):
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        p = cache_path(symbol, start, end)
+        payload = {
+            "schema": CACHE_SCHEMA, "symbol": symbol,
+            "start": start, "end": end,
+            "created": iso(now()),
+            "count": len(bars),
+            "bars": [_bar_to_tuple(b) for b in bars],
+        }
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+def fetch_minutes_range(sym, start, end, use_cache=True):
+    if end <= start: return []
+    if use_cache:
+        cached = load_cache_minutes(sym, start, end)
+        if cached is not None:
+            print("  %s: из кэша, %d минутных свечей" % (sym, len(cached)))
+            return cached
+    t0 = time.time()
+    bars = fetch_candles(sym, interval="1", step_sec=MINUTE, start=start, end=end)
+    print("  %s: скачано %d минутных свечей (%.1fs)" % (sym, len(bars), time.time() - t0))
+    if use_cache:
+        save_cache_minutes(sym, start, end, bars)
+    return bars
+
 def find_fvg(rows, d):
     for i in range(len(rows) - 1, max(1, len(rows) - 8), -1):
         if i < 2: break
@@ -83,10 +138,6 @@ def find_fvg(rows, d):
     return None
 
 def sweep3(rows, d):
-    """Sweep3Candle 1:1:
-    C1 → C2 фитилём снимает экстремум C1 и закрывается телом внутри C1 → FVG в сторону d.
-    SL = фитиль C1, TP = противоположный фитиль C1, entry = середина FVG.
-    """
     if len(rows) < 5 or d not in (1, -1): return None
     c1, c2 = rows[-2], rows[-1]
     if d == 1:
@@ -133,10 +184,6 @@ def find_setups_sweep3(frames):
 
 def crossing(bar, level, d):
     return bar.h >= level if d == 1 else bar.l <= level
-
-def fetch_minutes_range(sym, start, end):
-    if end <= start: return []
-    return fetch_candles(sym, interval="1", step_sec=MINUTE, start=start, end=end)
 
 def simulate_trade(setup, minutes_list, ts_signal):
     d = setup["d"]; entry = setup["entry"]; stop = setup["sl"]
@@ -275,14 +322,13 @@ def print_stats(results):
         wr = sum(1 for x in items if (x["net_r"] or 0) > 0) / len(items) * 100
         print("  %s: %d | WR net %.1f%% | avg net R %+.3f" % (tf, len(items), wr, avg))
 
-def run_backtest(symbols, start_ts, end_ts, out_csv):
+def run_backtest(symbols, start_ts, end_ts, out_csv, use_cache=True):
     results = []; total_steps = (end_ts - start_ts) // Q
     minute_cache = {}
-    print("Загрузка минутных свечей для %d символов..." % len(symbols))
+    print("Загрузка минутных свечей для %d символов (кэш=%s)..." % (len(symbols), "ON" if use_cache else "OFF"))
+    print("Кэш-папка: %s" % CACHE_DIR)
     for sym in symbols:
-        t0 = time.time()
-        minute_cache[sym] = fetch_minutes_range(sym, start_ts, end_ts)
-        print("  %s: %d минутных свечей (%.1fs)" % (sym, len(minute_cache[sym]), time.time() - t0))
+        minute_cache[sym] = fetch_minutes_range(sym, start_ts, end_ts, use_cache=use_cache)
     print("\nСканируем с шагом 15м...")
     ts = start_ts + Q; step_idx = 0
     window = TIME_STOP_HOURS * H + ENTRY_EXPIRY_HOURS * H
@@ -337,12 +383,14 @@ def main():
     p.add_argument("--start", required=True)
     p.add_argument("--end", required=True)
     p.add_argument("--out", default="sweep3_simple.csv")
+    p.add_argument("--no-cache", action="store_true", help="Игнорировать кэш")
     args = p.parse_args()
     symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
     start = parse_date(args.start); end = parse_date(args.end)
     if end <= start: print("Ошибка: end <= start"); return 1
     if end > now(): print("Ошибка: end в будущем"); return 1
-    run_backtest(symbols, start, end, args.out); return 0
+    run_backtest(symbols, start, end, args.out, use_cache=not args.no_cache)
+    return 0
 
 if __name__ == "__main__":
     raise SystemExit(main())
